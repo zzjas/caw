@@ -40,6 +40,7 @@ from caw.models import (
     UsageStats,
 )
 from caw.provider import Provider, ProviderSession
+from caw.providers.claude_transcript import allocate_cost, load_native_subagents
 
 # -- Tool group → Claude Code tool name mapping --------------------------------
 
@@ -115,6 +116,21 @@ def _turn_failed(turn: Turn, *, is_error: bool, subtype: str) -> bool:
     failed turn that already ran tools rather than redoing them.
     """
     return is_error or subtype.startswith("error") or _failure_text(turn)
+
+
+def _merge_counts(into: dict[str, Any], src: dict[str, Any]) -> None:
+    """Add *src*'s numeric leaves into *into*, recursing through nested dicts.
+
+    For rolling one ``subagent_stats`` block per turn up into a session total
+    without hard-coding the CLI's key set, which grows.
+    """
+    for key, value in src.items():
+        if isinstance(value, dict):
+            _merge_counts(into.setdefault(key, {}), value)
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            into[key] = value
+        else:
+            into[key] = into.get(key, 0) + value
 
 
 # -- Subprocess registry + atexit cleanup -------------------------------------
@@ -412,6 +428,11 @@ class ClaudeCodeSession(ProviderSession):
         # Error flags from the most recent turn's ``result`` event; see send().
         self._last_is_error: bool = False
         self._last_subtype: str = ""
+        # Session-wide breakdowns accumulated off the ``result`` events, exposed
+        # on Trajectory.metadata: per-model tokens (so a caller can price a run
+        # exactly instead of at a blended rate) and the native-Agent fan-out.
+        self._model_usage: dict[str, dict[str, Any]] = {}
+        self._subagent_stats: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # MCP config helpers
@@ -643,6 +664,7 @@ class ClaudeCodeSession(ProviderSession):
         self._has_sent = True
 
         turn = Turn(input=message, output=blocks, usage=usage, duration_ms=duration_ms)
+        self._attach_native_subagents([turn])
 
         if display:
             display.on_turn_end(turn.result, usage, duration_ms)
@@ -652,6 +674,46 @@ class ClaudeCodeSession(ProviderSession):
         self._total_usage = self._total_usage + turn.usage
         self._total_duration_ms += turn.duration_ms
         return turn
+
+    def _attach_native_subagents(self, turns: list[Turn], *, refresh: bool = False) -> None:
+        """Hang each native ``Agent`` subagent's transcript off the call that spawned it.
+
+        The CLI's own subagent tool tells the parent only "Async agent launched
+        successfully"; the transcript on disk is the only record of what the
+        fan-out actually did.  Best-effort by construction — a still-running
+        background agent has a partial file and a missing one leaves the tool
+        call exactly as it was — and never fatal, because a turn that ran is
+        worth more than a complete audit trail of it.  ``end()`` runs it again
+        with ``refresh``, which is what picks up an agent that was still writing
+        when its turn was handed back.
+        """
+        try:
+            by_tool_use = load_native_subagents(self._session_id)
+        except Exception:  # pragma: no cover - harvesting must never fail a turn
+            logger.debug("native subagent harvest failed for session %s", self._session_id, exc_info=True)
+            return
+        if not by_tool_use:
+            return
+
+        for turn in turns:
+            attached: list[Trajectory] = []
+            for block in turn.output:
+                if not isinstance(block, ToolUse):
+                    continue
+                traj = by_tool_use.get(block.id)
+                if traj is None:
+                    continue
+                existing = block.subagent_trajectory
+                # A caw subagent's trajectory is its own record and is never
+                # overwritten; a previous harvest of this same agent is, since
+                # the later read of the transcript is the more complete one.
+                if existing is not None and not (refresh and existing.metadata.get("native_subagent")):
+                    continue
+                block.subagent_trajectory = traj
+                attached.append(traj)
+            # The turn's own usage already bills these, so this splits that
+            # number rather than adding to it — see transcript.allocate_cost.
+            allocate_cost(turn.usage, attached)
 
     # ------------------------------------------------------------------
     # Usage-limit detection (called by core Session auto-wait loop)
@@ -791,9 +853,37 @@ class ClaudeCodeSession(ProviderSession):
         elif event_type == "result":
             self._last_is_error = bool(event.get("is_error"))
             self._last_subtype = str(event.get("subtype") or "")
+            self._accumulate_breakdowns(event)
             return self._parse_usage(event), event.get("duration_ms", 0)
 
         return None
+
+    def _accumulate_breakdowns(self, event: dict[str, Any]) -> None:
+        """Fold a ``result`` event's per-model usage and fan-out counts into session totals."""
+        model_usage = event.get("modelUsage")
+        if isinstance(model_usage, dict):
+            for model, entry in model_usage.items():
+                if not isinstance(entry, dict):
+                    continue
+                into = self._model_usage.setdefault(
+                    str(model),
+                    {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "cost_usd": 0.0,
+                    },
+                )
+                into["input_tokens"] += entry.get("inputTokens", 0) or 0
+                into["output_tokens"] += entry.get("outputTokens", 0) or 0
+                into["cache_read_tokens"] += entry.get("cacheReadInputTokens", 0) or 0
+                into["cache_write_tokens"] += entry.get("cacheCreationInputTokens", 0) or 0
+                into["cost_usd"] += entry.get("costUSD", 0.0) or 0.0
+
+        stats = event.get("subagent_stats")
+        if isinstance(stats, dict):
+            _merge_counts(self._subagent_stats, stats)
 
     # ------------------------------------------------------------------
     # Static helpers
@@ -832,6 +922,28 @@ class ClaudeCodeSession(ProviderSession):
 
     @staticmethod
     def _parse_usage(event: dict[str, Any]) -> UsageStats:
+        """Tokens and dollars for the whole CLI invocation, on one scope.
+
+        ``event["usage"]`` counts the **main thread only**, while
+        ``total_cost_usd`` bills the **whole session** — native ``Agent``
+        subagents included.  Reading one of each is how a fan-out ends up at
+        full price against a token count a fraction of its real size.
+
+        ``modelUsage`` is the session-wide token breakdown, and its per-model
+        ``costUSD`` sums to exactly ``total_cost_usd``, which is what proves the
+        two share a scope.  Fall back to ``usage`` only for a CLI old enough not
+        to emit it.
+        """
+        model_usage = event.get("modelUsage")
+        if isinstance(model_usage, dict) and model_usage:
+            entries = [m for m in model_usage.values() if isinstance(m, dict)]
+            return UsageStats(
+                input_tokens=sum(m.get("inputTokens", 0) or 0 for m in entries),
+                output_tokens=sum(m.get("outputTokens", 0) or 0 for m in entries),
+                cache_read_tokens=sum(m.get("cacheReadInputTokens", 0) or 0 for m in entries),
+                cache_write_tokens=sum(m.get("cacheCreationInputTokens", 0) or 0 for m in entries),
+                cost_usd=event.get("total_cost_usd", 0.0),
+            )
         u = event.get("usage", {})
         return UsageStats(
             input_tokens=u.get("input_tokens", 0),
@@ -871,10 +983,23 @@ class ClaudeCodeSession(ProviderSession):
             usage=self._total_usage,
             duration_ms=self._total_duration_ms,
             reasoning=self._reasoning or "",
-            metadata={},
+            metadata=self._breakdown_metadata(),
         )
 
+    def _breakdown_metadata(self) -> dict[str, Any]:
+        """Per-model usage and native fan-out counts, omitted when the CLI said nothing."""
+        meta: dict[str, Any] = {}
+        if self._model_usage:
+            meta["model_usage"] = self._model_usage
+        if self._subagent_stats:
+            meta["subagent_stats"] = self._subagent_stats
+            spawned = self._subagent_stats.get("spawned")
+            if isinstance(spawned, int):
+                meta["subagent_calls"] = spawned
+        return meta
+
     def end(self) -> Trajectory:
+        self._attach_native_subagents(self._turns, refresh=True)
         traj = self.trajectory
         if self._mcp_config_path and os.path.exists(self._mcp_config_path):
             os.unlink(self._mcp_config_path)

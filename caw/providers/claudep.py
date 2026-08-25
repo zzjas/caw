@@ -97,6 +97,18 @@ def _classify_interactive_block(transcript: str) -> str | None:
     return None
 
 
+def _usage_delta(previous: UsageStats | None, latest: UsageStats) -> UsageStats:
+    """What *latest* adds over *previous* — ``latest`` itself when nothing came before."""
+    if previous is None:
+        return latest
+    return UsageStats(
+        input_tokens=latest.input_tokens - previous.input_tokens,
+        output_tokens=latest.output_tokens - previous.output_tokens,
+        cache_read_tokens=latest.cache_read_tokens - previous.cache_read_tokens,
+        cache_write_tokens=latest.cache_write_tokens - previous.cache_write_tokens,
+    )
+
+
 class ClaudePSession(ClaudeCodeSession):
     """Subscription-backed Claude Code session driven through the interactive TUI."""
 
@@ -126,6 +138,8 @@ class ClaudePSession(ClaudeCodeSession):
         )
         self._timeout_sec = timeout_sec
         self._strip_provider_env = strip_provider_env
+        # Usage last counted for each ``message.id``; see _drain_jsonl.
+        self._counted_messages: dict[str, UsageStats] = {}
 
     # ------------------------------------------------------------------
     # Core send (interactive pty + session-JSONL tail)
@@ -280,8 +294,18 @@ class ClaudePSession(ClaudeCodeSession):
                         display.on_metadata(model=self._model)
                     log_metadata(self._logger, model=self._model)
                 self._emit_blocks(self._parse_assistant_blocks(event), blocks, tool_blocks, display)
+                # The session JSONL writes one row per content block and restates
+                # that message's usage on every one of them, so counting rows
+                # inflates a turn by however many blocks the model emitted.  The
+                # restatements are also *revisions* — the early ones carry the
+                # message_start snapshot, whose output_tokens is a placeholder —
+                # so each message contributes the difference from what it last
+                # said, and a message ends up counted once, at its final figures.
                 if isinstance(msg.get("usage"), dict):
-                    usage = usage + self._usage_from_message(msg)
+                    message_id = msg.get("id") or ""
+                    latest = self._usage_from_message(msg)
+                    usage = usage + _usage_delta(self._counted_messages.get(message_id), latest)
+                    self._counted_messages[message_id] = latest
                 stop_reason = msg.get("stop_reason")
                 if stop_reason is not None and stop_reason not in _NON_TERMINAL_STOP_REASONS:
                     terminal = True

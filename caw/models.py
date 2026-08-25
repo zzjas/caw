@@ -229,8 +229,9 @@ class Turn:
 class Trajectory:
     """Complete record of a session.
 
-    ``usage`` tracks this agent's own token usage. Use ``total_usage`` to get
-    the accumulated usage including all nested subagent trajectories.
+    ``usage`` is what this session was billed for. Use ``total_usage`` to add
+    the nested subagent trajectories that were billed *separately* — see
+    ``usage_in_parent`` for the ones that were not.
     """
 
     agent: str
@@ -246,6 +247,12 @@ class Trajectory:
     usage: UsageStats = field(default_factory=UsageStats)
     duration_ms: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: True when this trajectory's ``usage`` is a *slice* of its parent's rather
+    #: than an addition to it: a Claude Code native ``Agent`` subagent runs
+    #: inside the parent's own CLI session, so the parent's usage already counts
+    #: it and ``total_usage`` must not add it again.  A caw subagent is the
+    #: other case — its own CLI session, its own bill — and stays additive.
+    usage_in_parent: bool = False
 
     @property
     def num_turns(self) -> int:
@@ -289,12 +296,17 @@ class Trajectory:
 
     @property
     def total_usage(self) -> UsageStats:
-        """Accumulated usage: own + all nested subagent trajectories (recursive)."""
+        """Accumulated usage: own + every separately-billed nested subagent.
+
+        A subagent flagged ``usage_in_parent`` is skipped whole (its own nested
+        agents with it) because ``self.usage`` already covers it.
+        """
         total = self.usage
         for turn in self.turns:
             for block in turn.output:
-                if isinstance(block, ToolUse) and block.subagent_trajectory:
-                    total = total + block.subagent_trajectory.total_usage
+                sub = block.subagent_trajectory if isinstance(block, ToolUse) else None
+                if sub is not None and not sub.usage_in_parent:
+                    total = total + sub.total_usage
         return total
 
     @property
@@ -345,6 +357,9 @@ class Trajectory:
             "total_usage": self.total_usage.to_dict(),
             "duration_ms": self.duration_ms,
             "metadata": self.metadata,
+            # Omitted when false, like ToolUse.is_error — a separately-billed
+            # trajectory serialises byte-for-byte as it did before this field.
+            **({"usage_in_parent": True} if self.usage_in_parent else {}),
         }
 
     @classmethod
@@ -372,6 +387,7 @@ class Trajectory:
             usage=UsageStats.from_dict(d.get("usage", {})),
             duration_ms=d.get("duration_ms", 0),
             metadata=d.get("metadata", {}),
+            usage_in_parent=d.get("usage_in_parent", False),
         )
 
 

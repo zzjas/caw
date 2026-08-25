@@ -328,14 +328,50 @@ body {
 .tj-tool-result.error .tj-tool-call-name { color: var(--accent-red); }
 .tj-subagent {
   margin-top: 8px;
-  background: var(--bg-secondary);
+  background: var(--bg-primary);
   border-radius: 8px;
-  border: 1px solid var(--border-color);
-  padding: 10px 12px;
+  border: 1px solid #e67e22;
+  overflow: hidden;
 }
-.tj-subagent h5 { margin: 0 0 6px 0; font-size: 13px; color: var(--text-muted); }
-.tj-subagent-meta { font-size: 12px; color: var(--text-tertiary); margin-bottom: 4px; }
-.tj-subagent-line { font-size: 13px; margin-bottom: 4px; }
+.tj-subagent > summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-size: 13px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  user-select: none;
+}
+.tj-subagent > summary:hover { background: var(--bg-hover); }
+.tj-subagent > summary::marker { color: #e67e22; }
+.tj-subagent-name { font-weight: 600; color: #e67e22; }
+.tj-subagent-desc {
+  color: var(--text-secondary);
+  flex: 1;
+  min-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tj-subagent-stats {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', monospace;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.tj-subagent-body {
+  padding: 4px 12px 12px 12px;
+  border-top: 1px solid var(--border-color);
+}
+.tj-subagent-prompt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--text-muted);
+  margin: 8px 0 2px;
+}
+.tj-subagent-empty { font-size: 13px; color: var(--text-muted); padding: 8px 0; }
 .tj-expand-btn {
   background: none;
   border: 1px solid var(--border-color);
@@ -469,8 +505,11 @@ function buildViewData(raw) {
   if (usage.cache_write_tokens) meta.cache_write_tokens = fmtTokens(usage.cache_write_tokens);
   if (usage.cost_usd) meta.cost = fmtCost(usage.cost_usd);
 
-  // Custom metadata
+  // Custom metadata. model_usage gets its own card; subagent_stats is a wide
+  // nested object that reads as noise in a grid cell, so only the count shows.
+  const modelUsage = (raw.metadata || {}).model_usage || null;
   for (const [k, v] of Object.entries(raw.metadata || {})) {
+    if (k === 'model_usage' || k === 'subagent_stats') continue;
     meta[k] = typeof v === 'object' ? JSON.stringify(v) : String(v);
   }
 
@@ -521,7 +560,7 @@ function buildViewData(raw) {
       });
     }
   }
-  return { metadata: meta, tool_usage: toolUsage, messages };
+  return { metadata: meta, tool_usage: toolUsage, messages, model_usage: modelUsage };
 }
 
 /* ──────────────────────────────────────────────────────────────────
@@ -541,6 +580,26 @@ function renderMetadataGrid(meta) {
       '</div>'
     ).join('') +
   '</div>';
+}
+
+/* Per-model tokens for the whole CLI session, subagents included — what a
+   blended $/token rate cannot tell you. */
+function renderModelUsage(byModel) {
+  const rows = Object.entries(byModel || {});
+  if (!rows.length) return '';
+  const cells = rows.map(([model, u]) =>
+    '<div class="tj-tool-stat">' +
+      '<span class="tj-tool-name">' + esc(model) + '</span>' +
+      '<span class="tj-tool-count">' +
+        fmtTokens(u.input_tokens) + ' in &middot; ' +
+        fmtTokens(u.output_tokens) + ' out &middot; ' +
+        fmtTokens(u.cache_read_tokens) + ' cached &middot; ' +
+        fmtTokens(u.cache_write_tokens) + ' written &middot; ' +
+        fmtCost(u.cost_usd) +
+      '</span>' +
+    '</div>'
+  ).join('');
+  return '<div class="tj-card"><h2>Model Usage</h2>' + cells + '</div>';
 }
 
 function renderToolUsage(usage) {
@@ -611,29 +670,52 @@ function renderContentBlock(block) {
   return '<div class="tj-muted">' + esc(JSON.stringify(block)) + '</div>';
 }
 
+/* Folded by default: a fan-out can attach dozens of these, and each one is a
+   full trajectory. Expanding renders it through renderContentBlock, so a
+   subagent that spawned its own subagents nests the same way, all the way down. */
 function renderSubagentTrajectory(traj) {
   const turns = traj.turns || [];
-  const agent = traj.agent || '';
-  const model = traj.model || '';
-  let linesHtml = '';
+  const meta = traj.metadata || {};
+  const usage = traj.usage || {};
+
+  let toolCalls = 0;
   for (const turn of turns) {
-    const inputPreview = (turn.input || '').slice(0, 200);
-    linesHtml += '<div class="tj-subagent-line"><span class="tj-role">user</span>' + esc(inputPreview) + (turn.input.length > 200 ? '...' : '') + '</div>';
-    for (const block of (turn.output || [])) {
-      if (block.type === 'text') {
-        const preview = (block.text || '').slice(0, 200);
-        linesHtml += '<div class="tj-subagent-line"><span class="tj-role">assistant</span>' + esc(preview) + (block.text.length > 200 ? '...' : '') + '</div>';
-      } else if (block.type === 'tool_use') {
-        linesHtml += '<div class="tj-subagent-line"><span class="tj-role">tool</span>&#128295; ' + esc(block.name) + '</div>';
-      }
-    }
+    for (const block of (turn.output || [])) if (block.type === 'tool_use') toolCalls++;
   }
-  const label = 'Subagent' + (agent ? ' (' + esc(agent) + ')' : '') + (model ? ' &mdash; ' + esc(model) : '');
-  return '<div class="tj-subagent">' +
-    '<h5>' + label + '</h5>' +
-    '<div class="tj-subagent-meta"><strong>Turns:</strong> ' + turns.length + '</div>' +
-    linesHtml +
-  '</div>';
+
+  const allocated = meta.cost_basis === 'allocated';
+  const stats = [
+    turns.length + (turns.length === 1 ? ' turn' : ' turns'),
+    toolCalls + (toolCalls === 1 ? ' tool' : ' tools'),
+  ];
+  if (usage.output_tokens) stats.push(fmtTokens(usage.output_tokens) + ' out');
+  if (usage.cache_read_tokens) stats.push(fmtTokens(usage.cache_read_tokens) + ' cached');
+  if (usage.cost_usd) stats.push(fmtCost(usage.cost_usd) + (allocated ? '*' : ''));
+  // The CLI bills one session, so a subagent's dollars can only ever be a share
+  // of the parent's — say so rather than letting the number read as measured.
+  const costNote = allocated ? ' title="* share of the parent session&#x27;s cost, apportioned by tokens"' : '';
+
+  const name = traj.agent || 'Subagent';
+  const depth = meta.spawn_depth ? ' &middot; depth ' + esc(meta.spawn_depth) : '';
+  const model = traj.model ? ' &middot; ' + esc(traj.model) : '';
+
+  let body = '';
+  for (const turn of turns) {
+    if (turn.input) {
+      body += '<div class="tj-subagent-prompt">prompt</div>' + renderCollapsiblePre(turn.input);
+    }
+    body += (turn.output || []).map(b => renderContentBlock(b)).join('');
+  }
+  if (!body) body = '<div class="tj-subagent-empty">No transcript recorded for this subagent.</div>';
+
+  return '<details class="tj-subagent">' +
+    '<summary>' +
+      '<span class="tj-subagent-name">&#129302; ' + esc(name) + '</span>' +
+      '<span class="tj-subagent-desc">' + esc(meta.description || '') + '</span>' +
+      '<span class="tj-subagent-stats"' + costNote + '>' + stats.join(' &middot; ') + model + depth + '</span>' +
+    '</summary>' +
+    '<div class="tj-subagent-body">' + body + '</div>' +
+  '</details>';
 }
 
 function renderMessage(msg, index, total) {
@@ -685,6 +767,7 @@ function render() {
     '</div>' +
 
     '<div class="tj-card"><h2>Metadata</h2>' + renderMetadataGrid(vd.metadata) + '</div>' +
+    renderModelUsage(vd.model_usage) +
     '<div class="tj-card"><h2>Tool Usage</h2>' + renderToolUsage(vd.tool_usage) + '</div>' +
 
     '<div class="tj-conversation-layout">' +

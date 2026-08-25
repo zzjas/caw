@@ -53,8 +53,9 @@ Trajectory
 │   ├── usage: UsageStats
 │   ├── duration_ms: int
 │   └── failure_reason: str | None   # set only on a turn the CLI reported failed
-├── usage: UsageStats        # this agent's own usage
-└── total_usage: UsageStats  # own + all nested subagents (recursive)
+├── usage: UsageStats          # what this session was billed for
+├── usage_in_parent: bool      # True when `usage` is a slice of the parent's
+└── total_usage: UsageStats    # own + every separately-billed nested subagent
 ```
 
 Handy properties: `traj.result` (final text), `traj.num_turns`, `traj.total_tool_calls`,
@@ -90,8 +91,11 @@ or [`ToolUse`][caw.ToolUse] (which may carry a nested `subagent_trajectory`).
 [`UsageStats`][caw.UsageStats] holds `input_tokens`, `output_tokens`, cache token counts, and
 `cost_usd`. They add together (`a + b`), and `total_tokens` sums input + output.
 
-The distinction that matters: `trajectory.usage` is *this* agent's own consumption, while
-`trajectory.total_usage` includes every nested [subagent](../guides/subagents.md) recursively.
+The distinction that matters: `trajectory.usage` is what *this* session was billed for, while
+`trajectory.total_usage` adds every nested [subagent](../guides/subagents.md) that was billed
+**separately** — a caw subagent runs its own CLI session, so it adds. A Claude Code *native*
+`Agent` subagent runs inside the parent's session and is already inside the parent's `usage`;
+it is marked `usage_in_parent` and `total_usage` skips it rather than counting it twice.
 For cost dashboards over many files, [`FastStats`](../guides/display-and-logging.md) extracts
 these totals without parsing the whole trajectory.
 
