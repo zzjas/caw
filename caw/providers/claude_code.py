@@ -6,11 +6,13 @@ import atexit
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -109,6 +111,16 @@ def _failure_text(turn: Turn) -> bool:
     return "".join(b.text for b in texts).strip().lower().startswith(_FAILURE_TEXT_PREFIXES)
 
 
+def _also(existing: str | None, reason: str) -> str:
+    """Join a new failure reason onto one the turn already carries.
+
+    ``_send_once`` may already have recorded that it cut the turn off; a
+    CLI-reported failure on top of that is a second fact about the same turn,
+    not a replacement for the first.
+    """
+    return f"{existing}; {reason}" if existing else reason
+
+
 def _turn_failed(turn: Turn, *, is_error: bool, subtype: str) -> bool:
     """True when the CLI reported *turn* as failed, by either signal.
 
@@ -116,6 +128,17 @@ def _turn_failed(turn: Turn, *, is_error: bool, subtype: str) -> bool:
     failed turn that already ran tools rather than redoing them.
     """
     return is_error or subtype.startswith("error") or _failure_text(turn)
+
+
+def _has_model_usage(event: dict[str, Any]) -> bool:
+    """Whether a ``result`` event carries the session-wide token breakdown."""
+    model_usage = event.get("modelUsage")
+    return isinstance(model_usage, dict) and bool(model_usage)
+
+
+def _is_error_result(event: dict[str, Any]) -> bool:
+    """Whether a ``result`` event reports its turn as failed. See ``_turn_failed``."""
+    return bool(event.get("is_error")) or str(event.get("subtype") or "").startswith("error")
 
 
 def _merge_counts(into: dict[str, Any], src: dict[str, Any]) -> None:
@@ -322,6 +345,116 @@ class _StderrDrain:
         return body
 
 
+# -- stdout pump: reading past a turn boundary, bounded -----------------------
+#
+# A ``result`` event ends a *turn*, not the CLI's session.  When the agent has
+# launched native ``Agent`` subagents in the background, the CLI keeps running:
+# a subagent finishing wakes the main thread, it takes another turn to read what
+# came back, and each of those turns gets its own ``result``.  The CLI holds
+# them and flushes them together at the end, then exits on its own.
+#
+# Observed on claude 2.1.251, two background agents staggered 60s apart, the
+# parent told to end its turn immediately after launching them:
+#
+#     4.2s  task_started (x2)          |  70.5s  result   num_turns=3
+#     4.5s  subagent 1 replies         |  70.5s  result   origin=task-notification
+#    68.9s  subagent 2 replies         |  70.5s  result   origin=task-notification
+#    70.5s  main thread's last text    |  70.7s  EOF, exit 0
+#
+# Stopping the read at the first of those three left two turns' accounting on
+# the floor and SIGKILLed a CLI that was 0.2s from exiting cleanly -- before it
+# had finished flushing its subagents' transcripts, which is what
+# ``claude_transcript.load_native_subagents`` later reads.
+#
+# So the read continues past a ``result``.  What it must not do is block
+# forever: a shell the agent backgrounded through its Bash tool inherits stdout
+# and holds the pipe open after the CLI is gone, so EOF may never come.  Hence a
+# pump on its own thread and a consumer that waits with a deadline -- the exit
+# condition becomes "the CLI said it was done" or "the CLI is gone", with the
+# clock only as a backstop.
+
+#: Sentinel: no line arrived before the deadline.  Distinct from ``None``, which
+#: the pump yields exactly once, at EOF.
+_TIMED_OUT = object()
+
+#: How often the drain wakes to re-check the CLI's liveness.
+_DRAIN_POLL_SECONDS = 0.25
+
+#: How long to keep draining after the CLI has exited.  Only reached when
+#: something *other* than the CLI is holding stdout open -- i.e. exactly the
+#: backgrounded-shell case -- so it needs to cover a final buffered flush and
+#: nothing more.
+_DRAIN_AFTER_EXIT_SECONDS = 2.0
+
+#: Silence that ends a drain when the CLI reported no background work
+#: outstanding.  It is only waiting for the process to exit; anything longer is
+#: a CLI not behaving as any observed version does.
+_DRAIN_SETTLE_SECONDS = 15.0
+
+#: Silence that ends a drain while background tasks are still live.  Generous:
+#: the CLI legitimately goes quiet for as long as a background agent takes, and
+#: cutting it off is the bug this exists to fix.  Override with
+#: ``CAW_CLAUDE_DRAIN_IDLE`` (seconds).
+_DRAIN_IDLE_SECONDS = 900.0
+
+CAW_CLAUDE_DRAIN_IDLE = "CAW_CLAUDE_DRAIN_IDLE"
+
+
+def _drain_idle_limit() -> float:
+    raw = os.environ.get(CAW_CLAUDE_DRAIN_IDLE, "")
+    try:
+        return float(raw) if raw.strip() else _DRAIN_IDLE_SECONDS
+    except ValueError:
+        return _DRAIN_IDLE_SECONDS
+
+
+class _StdoutPump:
+    """Read a child's stdout on a thread so the consumer can time-bound a wait.
+
+    ``for line in proc.stdout`` cannot be given a deadline, and the process
+    whose output it is may already be dead with the pipe held open by something
+    else.  Moving the blocking read onto a daemon thread makes the consumer's
+    wait interruptible without making the read itself cancellable -- which it
+    isn't, and which is why the thread is a daemon.
+    """
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self._stream = proc.stdout
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        if self._stream is None:
+            self._queue.put(None)
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"caw-stdout-pump-{getattr(proc, 'pid', '?')}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            for line in self._stream:  # type: ignore[union-attr]
+                self._queue.put(line)
+        except (OSError, ValueError):
+            # Pipe closed under us by teardown -- treat as EOF.
+            pass
+        finally:
+            self._queue.put(None)
+
+    def next(self, timeout: float | None = None) -> str | None | object:
+        """The next line, ``None`` at EOF, or ``_TIMED_OUT`` if the wait expired.
+
+        ``timeout=None`` blocks, which is what the read before the first
+        ``result`` does: a turn may legitimately be silent for as long as its
+        longest tool call, so there is no deadline to impose there.
+        """
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return _TIMED_OUT
+
+
 # -- Usage-limit detection ----------------------------------------------------
 
 _LIMIT_RESET_RE = re.compile(
@@ -433,6 +566,15 @@ class ClaudeCodeSession(ProviderSession):
         # exactly instead of at a blended rate) and the native-Agent fan-out.
         self._model_usage: dict[str, dict[str, Any]] = {}
         self._subagent_stats: dict[str, Any] = {}
+        # The CLI's live background task list, as of its last
+        # ``background_tasks_changed``; see ``_drain_silence_limit``.
+        self._live_background_tasks: list[Any] = []
+        # Turns the CLI reports having taken, which exceeds ``len(self._turns)``
+        # whenever a background subagent woke the main thread — and how many of
+        # our turns were cut off mid-flight. Both on Trajectory.metadata,
+        # because a truncated run otherwise reads exactly like a clean one.
+        self._cli_turns = 0
+        self._truncated_drains = 0
 
     # ------------------------------------------------------------------
     # MCP config helpers
@@ -493,15 +635,16 @@ class ClaudeCodeSession(ProviderSession):
             # A usage limit is a failure the auto-wait loop handles by sleeping;
             # it must reach the caller as a turn, not an exception.
             if self.detect_usage_limit(turn) is not None:
-                turn.failure_reason = f"usage limit ({self._failure_reason(turn)})"
+                turn.failure_reason = _also(turn.failure_reason, f"usage limit ({self._failure_reason(turn)})")
                 return turn
 
             if turn.tool_calls:
                 # Failed after doing work: the tool calls are real and re-sending
                 # would repeat them, so the partial turn stands — but say so,
                 # because it is not a clean completion.
-                turn.failure_reason = (
-                    f"{self._failure_reason(turn)} after {len(turn.tool_calls)} tool call(s); partial turn kept"
+                turn.failure_reason = _also(
+                    turn.failure_reason,
+                    f"{self._failure_reason(turn)} after {len(turn.tool_calls)} tool call(s); partial turn kept",
                 )
                 if self._logger:
                     self._logger.warn(f"claude reported a failed turn: {turn.failure_reason}")
@@ -575,13 +718,16 @@ class ClaudeCodeSession(ProviderSession):
         # Accumulated state for event processing
         blocks: list[ContentBlock] = []
         tool_blocks: dict[str, ToolUse] = {}
-        usage = UsageStats()
-        duration_ms = 0
         raw_lines: list[str] = []
+        # Every ``result`` event this invocation emits, in order -- one per turn
+        # the CLI took.  Folded into the turn's figures once, at the end, because
+        # they restate session totals rather than reporting independent slices.
+        results: list[dict[str, Any]] = []
         # Cleared per attempt so a stream that ends without a result event cannot
         # inherit the previous turn's verdict.
         self._last_is_error = False
         self._last_subtype = ""
+        self._live_background_tasks = []
 
         try:
             proc = subprocess.Popen(
@@ -600,15 +746,49 @@ class ClaudeCodeSession(ProviderSession):
         # Concurrent, so a chatty child can never fill the stderr pipe and block
         # in write() while we sit reading a stdout it cannot reach.
         stderr_drain = _StderrDrain(proc)
+        # ``proc.pid`` is the group id (start_new_session), and stays usable for
+        # killpg after the leader itself has been reaped -- which it may be here,
+        # since the CLI now often exits on its own before we tear down.
+        pgid = proc.pid
+        truncated: str | None = None
         try:
             # Write message to stdin, then close to signal EOF
             proc.stdin.write(message)  # type: ignore[union-attr]
             proc.stdin.close()  # type: ignore[union-attr]
 
-            # Stream stdout line by line
-            saw_result = False
-            for line in proc.stdout:  # type: ignore[union-attr]
-                line = line.rstrip("\n")
+            pump = _StdoutPump(proc)
+            last_line_at = time.monotonic()
+            cli_exited_at: float | None = None
+
+            while True:
+                # Before the first result there is no deadline to impose: a turn
+                # can be silent for as long as its longest tool call.  After it,
+                # the CLI is finishing up, so silence becomes a signal.
+                item = pump.next(None if not results else _DRAIN_POLL_SECONDS)
+
+                if item is None:  # EOF -- the CLI is done and nothing holds the pipe
+                    break
+
+                if item is _TIMED_OUT:
+                    now = time.monotonic()
+                    if cli_exited_at is None and proc.poll() is not None:
+                        cli_exited_at = now
+                    if cli_exited_at is not None:
+                        # The CLI is gone, so nothing more is coming from it. A
+                        # pipe still open past that is a descendant holding it --
+                        # the wedge the old early break existed to avoid. Not a
+                        # cut turn: the CLI got to finish its own work first.
+                        # Measured from the later of the exit and the last line,
+                        # so a final buffered flush is never read half-way.
+                        if now - max(cli_exited_at, last_line_at) >= _DRAIN_AFTER_EXIT_SECONDS:
+                            break
+                    elif now - last_line_at >= self._drain_silence_limit():
+                        truncated = f"silent for {int(now - last_line_at)}s"
+                        break
+                    continue
+
+                last_line_at = time.monotonic()
+                line = str(item).rstrip("\n")
                 raw_lines.append(line)
                 stripped = line.strip()
                 if not stripped:
@@ -620,25 +800,27 @@ class ClaudeCodeSession(ProviderSession):
 
                 result = self._process_event(event, blocks, tool_blocks, display)
                 if result is not None:
-                    usage, duration_ms = result
-                    saw_result = True
+                    results.append(result)
                 if self._step_callback and blocks:
                     self._step_callback(list(blocks))
-                if saw_result:
-                    # Turn is logically complete (terminal 'result' event). Do NOT
-                    # keep reading until stdout EOF: a descendant the agent left
-                    # running (e.g. a shell backgrounded via its Bash tool) can
-                    # inherit and hold this pipe open, blocking the read forever.
-                    # Stop here and reap the whole process group below.
-                    break
 
             self._last_raw_output = "\n".join(raw_lines)
 
-            if saw_result:
-                # The CLI is killed below, so its exit code is ours and says
-                # nothing; the result event already established the outcome.
-                survivors = _terminate_process_group(proc)
-                if survivors:
+            if results:
+                # The result events established the outcome, so the CLI's exit
+                # code adds nothing -- but the group still has to be reaped, both
+                # for a CLI we cut off and for descendants that outlived a clean
+                # exit (the ones that were holding this pipe open).
+                survivors = _terminate_process_group(proc, pgid=pgid)
+                if truncated:
+                    logger.warning(
+                        "claude was still running when the turn was cut off (%s); "
+                        "%d background task(s) live, %d descendant(s) reaped",
+                        truncated,
+                        len(self._live_background_tasks),
+                        len(survivors),
+                    )
+                elif survivors:
                     logger.warning(
                         "claude turn complete but %d descendant(s) still alive in the "
                         "process group (reaped) -- these would have wedged the read: %s",
@@ -656,14 +838,21 @@ class ClaudeCodeSession(ProviderSession):
                     raise RuntimeError(f"claude CLI exited with code {proc.returncode}: {stderr}")
 
         except (KeyboardInterrupt, Exception):
-            _terminate_process_group(proc)
+            _terminate_process_group(proc, pgid=pgid)
             raise
         finally:
             _unregister_process(proc)
 
         self._has_sent = True
 
+        usage, duration_ms = self._fold_results(results)
         turn = Turn(input=message, output=blocks, usage=usage, duration_ms=duration_ms)
+        if truncated:
+            # A cut turn used to be indistinguishable from a complete one, which
+            # is the property that let it go unnoticed; say so on the turn, where
+            # a caller deriving an outcome from the return value will see it.
+            turn.failure_reason = f"turn cut off while claude was still running ({truncated})"
+            self._truncated_drains += 1
         self._attach_native_subagents([turn])
 
         if display:
@@ -674,6 +863,66 @@ class ClaudeCodeSession(ProviderSession):
         self._total_usage = self._total_usage + turn.usage
         self._total_duration_ms += turn.duration_ms
         return turn
+
+    def _drain_silence_limit(self) -> float:
+        """How long a still-running CLI may go quiet before the turn is cut off.
+
+        Two tiers, because the two situations are not alike.  With background
+        tasks live the CLI is legitimately waiting on work that produces nothing
+        on this stream -- a 60-second background agent shows up as 60 seconds of
+        silence -- and cutting it off is the bug this exists to fix, so the
+        allowance is generous.  With nothing outstanding the CLI is only on its
+        way out, and anything beyond a settle window is a CLI not behaving as any
+        observed version does.
+        """
+        return _drain_idle_limit() if self._live_background_tasks else _DRAIN_SETTLE_SECONDS
+
+    def _fold_results(self, results: list[dict[str, Any]]) -> tuple[UsageStats, int]:
+        """One invocation's ``result`` events -> the turn's usage and duration.
+
+        The CLI emits one per turn it took, so a fan-out that woke the main
+        thread twice ends with three.  They are **not** independent slices:
+        ``modelUsage`` and ``total_cost_usd`` are the session's running totals
+        restated on each (on a real 3-result run, all three read 949 output
+        tokens and $0.036063), while ``usage`` is that one turn's main thread
+        alone (449, 81, 91).
+
+        So the session-scoped figures are taken from the last event -- summing
+        them would multiply the bill by the number of turns -- and the per-turn
+        ones, which are only reached on a CLI too old for ``modelUsage``, are
+        summed.  ``duration_ms`` is per turn in both cases and is summed; for a
+        single-result turn that is exactly what it was before.
+        """
+        if not results:
+            return UsageStats(), 0
+
+        last = results[-1]
+        # Any result reporting an error makes the invocation an error, so a
+        # failure in a task-notification turn cannot hide behind an earlier
+        # clean one. ``send`` will keep such a turn rather than re-send it,
+        # because a fan-out turn always has tool calls it must not repeat.
+        self._last_is_error = any(bool(r.get("is_error")) for r in results)
+        errored = next((r for r in results if _is_error_result(r)), last)
+        self._last_subtype = str(errored.get("subtype") or "")
+
+        # Fold the breakdowns once, from the final event only: the same
+        # restatement that would double the tokens would double ``spawned`` too.
+        self._accumulate_breakdowns(last)
+        self._cli_turns += sum(int(r.get("num_turns") or 0) for r in results)
+
+        usage = self._parse_usage(last)
+        if not _has_model_usage(last):
+            earlier = UsageStats()
+            for r in results[:-1]:
+                earlier = earlier + self._parse_usage(r)
+            usage = UsageStats(
+                input_tokens=usage.input_tokens + earlier.input_tokens,
+                output_tokens=usage.output_tokens + earlier.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens + earlier.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens + earlier.cache_write_tokens,
+                cost_usd=usage.cost_usd,  # cumulative already; adding it up would bill it twice
+            )
+        return usage, sum(int(r.get("duration_ms") or 0) for r in results)
 
     def _attach_native_subagents(self, turns: list[Turn], *, refresh: bool = False) -> None:
         """Hang each native ``Agent`` subagent's transcript off the call that spawned it.
@@ -831,11 +1080,26 @@ class ClaudeCodeSession(ProviderSession):
         blocks: list[ContentBlock],
         tool_blocks: dict[str, ToolUse],
         display: Display | None,
-    ) -> tuple[UsageStats, int] | None:
-        """Process a single JSONL event. Returns (usage, duration_ms) on 'result' events."""
+    ) -> dict[str, Any] | None:
+        """Process a single JSONL event. Returns the event itself when it is a 'result'.
+
+        The caller collects those rather than acting on each, because a ``result``
+        ends a turn and an invocation can contain several — see ``_fold_results``.
+        """
         event_type = event.get("type")
 
-        if event_type == "system" and event.get("subtype") == "init":
+        if event_type == "system" and event.get("subtype") == "background_tasks_changed":
+            # The CLI's live task list: backgrounded ``Agent`` subagents and
+            # backgrounded shells alike. The one authoritative statement that
+            # work is still outstanding, and so what decides how long a drain
+            # will wait. (``subagent_stats`` looks like it should serve here and
+            # does not: its ``completed`` was observed still reading 0 after an
+            # agent had completed, and its ``killed`` is a dict of reasons, not
+            # a count.)
+            tasks = event.get("tasks")
+            self._live_background_tasks = list(tasks) if isinstance(tasks, list) else []
+
+        elif event_type == "system" and event.get("subtype") == "init":
             if not self._model:
                 self._model = event.get("model", "")
                 if display and self._model:
@@ -851,10 +1115,7 @@ class ClaudeCodeSession(ProviderSession):
             self._pair_tool_results(event, tool_blocks, display)
 
         elif event_type == "result":
-            self._last_is_error = bool(event.get("is_error"))
-            self._last_subtype = str(event.get("subtype") or "")
-            self._accumulate_breakdowns(event)
-            return self._parse_usage(event), event.get("duration_ms", 0)
+            return event
 
         return None
 
@@ -996,6 +1257,13 @@ class ClaudeCodeSession(ProviderSession):
             spawned = self._subagent_stats.get("spawned")
             if isinstance(spawned, int):
                 meta["subagent_calls"] = spawned
+        if self._cli_turns > len(self._turns):
+            # Recorded only when it differs, and it differs for exactly one
+            # reason: a background subagent finished and woke the main thread
+            # for a turn we did not send.
+            meta["cli_turns"] = self._cli_turns
+        if self._truncated_drains:
+            meta["truncated_turns"] = self._truncated_drains
         return meta
 
     def end(self) -> Trajectory:
