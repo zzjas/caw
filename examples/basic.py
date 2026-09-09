@@ -29,6 +29,7 @@ def main():
         print(f"\nTurns: {traj.num_turns}")
         print(f"Total tool calls: {traj.total_tool_calls}")
         print(f"Total tokens: {traj.usage.total_tokens}")
+        print(f"Total cost: ${traj.usage.cost_usd:.4f}")
 
 
 if __name__ == "__main__":

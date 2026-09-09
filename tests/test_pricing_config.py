@@ -18,8 +18,13 @@ from caw.pricing_cli import app as pricing_app
 runner = CliRunner()
 
 
-def _usage(inp: int = 0, out: int = 0, cached: int = 0) -> UsageStats:
-    return UsageStats(input_tokens=inp, output_tokens=out, cache_read_tokens=cached)
+def _usage(inp: int = 0, out: int = 0, cached: int = 0, written: int = 0) -> UsageStats:
+    return UsageStats(
+        input_tokens=inp,
+        output_tokens=out,
+        cache_read_tokens=cached,
+        cache_write_tokens=written,
+    )
 
 
 # --- baked-in pricing -------------------------------------------------------
@@ -56,6 +61,21 @@ def test_compute_cost_from_baked():
 
 def test_compute_cost_unknown_model_is_zero():
     assert pricing.compute_cost("opencode", "openai/unknown", _usage(1_000_000, 1_000_000)) == 0.0
+
+
+def test_cache_writes_are_priced_when_the_model_lists_them():
+    # gpt-6-astra: 1M of each at 10 + 1 + 12.5 + 50 = 73.5
+    cost = pricing.compute_cost("codex", "gpt-6-astra", _usage(1_000_000, 1_000_000, 1_000_000, 1_000_000))
+    assert cost == 73.5
+
+
+def test_cache_writes_fall_back_to_the_input_rate():
+    # gpt-5.5 has no cache-write rate, so those tokens bill as ordinary input.
+    assert pricing.compute_cost("opencode", "openai/gpt-5.5", _usage(written=1_000_000)) == 5.0
+
+
+def test_cache_writes_cost_nothing_without_any_pricing():
+    assert pricing.compute_cost("opencode", "openai/unknown", _usage(written=1_000_000)) == 0.0
 
 
 # --- user overrides ---------------------------------------------------------
@@ -129,6 +149,14 @@ def test_cli_set_get_unset():
     res = runner.invoke(pricing_app, ["unset", "opencode", "openai/gpt-5.5"])
     assert res.exit_code == 0
     assert "reverts to shipped" in res.output
+
+
+def test_cli_sets_a_cache_write_rate():
+    res = runner.invoke(pricing_app, ["set", "codex", "gpt-5.3-codex", "--cache-write", "2.1875"])
+    assert res.exit_code == 0, res.output
+    assert "cache_write=2.1875" in res.output
+
+    assert pricing.get_pricing("codex", "gpt-5.3-codex")["cache_write"] == 2.1875
 
 
 def test_cli_set_requires_a_field():

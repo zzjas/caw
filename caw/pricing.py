@@ -30,7 +30,7 @@ from caw.models import UsageStats
 logger = logging.getLogger(__name__)
 
 # Rate fields recognised in a pricing entry (USD per 1M tokens).
-_RATE_FIELDS: tuple[str, ...] = ("input", "cached_input", "output")
+_RATE_FIELDS: tuple[str, ...] = ("input", "cached_input", "cache_write", "output")
 
 _baked_cache: dict[str, Any] | None = None
 
@@ -79,11 +79,19 @@ def get_pricing(agent: str, model: str) -> dict[str, float]:
 
 
 def compute_cost(agent: str, model: str, usage: UsageStats) -> float:
-    """Compute cost in USD from token counts and the effective pricing config."""
+    """Compute cost in USD from token counts and the effective pricing config.
+
+    The three input counts are disjoint buckets of one prompt — tokens read from
+    cache, tokens written to it, and the plain rest — so each is billed at its
+    own rate.  Models that don't price cache writes separately (everything
+    before the GPT-5.6 generation) simply charge them as ordinary input, which
+    is what the ``input`` fallback below expresses.
+    """
     pricing = get_pricing(agent, model)
     cost = (
         usage.input_tokens * pricing.get("input", 0.0)
         + usage.cache_read_tokens * pricing.get("cached_input", 0.0)
+        + usage.cache_write_tokens * pricing.get("cache_write", pricing.get("input", 0.0))
         + usage.output_tokens * pricing.get("output", 0.0)
     ) / 1_000_000
     return cost
@@ -126,8 +134,8 @@ def unset_user_pricing(agent: str, model: str) -> bool:
 def describe_pricing() -> list[dict[str, Any]]:
     """Return effective rates for every known agent/model, with provenance.
 
-    Each row is ``{"agent", "model", "input", "cached_input", "output",
-    "source"}`` where ``source`` is ``user`` (any field overridden) or
+    Each row is ``{"agent", "model", "input", "cached_input", "cache_write",
+    "output", "source"}`` where ``source`` is ``user`` (any field overridden) or
     ``baked``.  Powers ``caw pricing list``.
     """
     baked = _agent_tables(_baked_pricing())
@@ -146,6 +154,7 @@ def describe_pricing() -> list[dict[str, Any]]:
                     "model": model,
                     "input": merged.get("input"),
                     "cached_input": merged.get("cached_input"),
+                    "cache_write": merged.get("cache_write"),
                     "output": merged.get("output"),
                     "source": "user" if user_entry else "baked",
                 }

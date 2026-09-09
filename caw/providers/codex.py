@@ -5,11 +5,13 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from caw.display import Display, get_global_display
@@ -105,6 +107,59 @@ def detect_codex_usage_limit(text: str) -> int | None:
     return _parse_codex_reset_minutes(text) or _DEFAULT_WAIT_MINUTES
 
 
+# -- Model backfill from codex's rollout log ----------------------------------
+#
+# `codex exec --json` never names the model it ran: no event in the stream
+# carries one.  A session started without an explicit `-m` therefore recorded an
+# empty model and priced every turn at $0.  Codex's own rollout log does record
+# it, in a `turn_context` event written at the start of each turn, so we read it
+# back from there.
+
+
+def _codex_home() -> Path:
+    """Codex's state directory (``$CODEX_HOME``, else ``~/.codex``)."""
+    home = os.environ.get("CODEX_HOME")
+    return Path(home).expanduser() if home else Path.home() / ".codex"
+
+
+def _find_rollout(thread_id: str) -> Path | None:
+    """Locate the rollout log codex wrote for *thread_id*."""
+    root = _codex_home() / "sessions"
+    if not thread_id or not root.is_dir():
+        return None
+    # Rollouts live at sessions/YYYY/MM/DD/rollout-<local timestamp>-<thread
+    # id>.jsonl.  Today's directory is the overwhelmingly common case, so try it
+    # before walking a tree that accumulates a file per session forever.
+    pattern = f"rollout-*-{thread_id}.jsonl"
+    matches = sorted((root / datetime.now().strftime("%Y/%m/%d")).glob(pattern))
+    if not matches:
+        matches = sorted(root.rglob(pattern))
+    return matches[-1] if matches else None
+
+
+def _rollout_model(path: Path) -> str | None:
+    """Read the model out of the first ``turn_context`` event in a rollout log."""
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                # Cheap prefilter: rollout lines are large (the whole system
+                # prompt is one of them) and only one type carries a model.
+                if '"turn_context"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "turn_context":
+                    continue
+                model = event.get("payload", {}).get("model")
+                if isinstance(model, str) and model:
+                    return model
+    except OSError:
+        logger.debug("Could not read codex rollout at %s", path, exc_info=True)
+    return None
+
+
 # -- Subprocess registry + atexit cleanup -------------------------------------
 
 _active_processes: set[subprocess.Popen] = set()
@@ -196,6 +251,9 @@ class CodexSession(ProviderSession):
         self._created_at = datetime.now(timezone.utc).isoformat()
         self._has_sent = False
         self._thread_id: str | None = None
+        # Model read back from codex's rollout log when the caller pinned none.
+        self._detected_model: str = ""
+        self._model_lookup_done = False
         self._turns: list[Turn] = []
         self._total_usage = UsageStats()
         self._total_duration_ms = 0
@@ -553,17 +611,42 @@ class CodexSession(ProviderSession):
     # Usage parsing
     # ------------------------------------------------------------------
 
+    @property
+    def _effective_model(self) -> str:
+        """The pinned model, else whichever one codex picked for itself.
+
+        The lookup touches the filesystem, so it runs at most once per session:
+        a hit is cached, and a miss (no rollout yet, or none that names a model)
+        is remembered too rather than re-walking the rollout tree every turn.
+        """
+        if self._model:
+            return self._model
+        if not self._model_lookup_done and self._thread_id:
+            path = _find_rollout(self._thread_id)
+            self._detected_model = (_rollout_model(path) if path else None) or ""
+            self._model_lookup_done = True
+            if self._detected_model and self._logger:
+                self._logger.info(f"codex ran model {self._detected_model} (from its rollout log)")
+        return self._detected_model
+
     def _parse_usage(self, event: dict[str, Any]) -> UsageStats:
+        # `input_tokens` is the whole prompt; the cached and cache-write counts
+        # are disjoint subsets of it, billed at their own rates (a write costs
+        # 1.25x plain input, a read 0.1x).  What's left after removing both is
+        # what `input_tokens` means everywhere else in caw: uncached input.
+        # `reasoning_output_tokens` needs no such handling — it is already part
+        # of `output_tokens`.
         u = event.get("usage", {})
         raw_input = u.get("input_tokens", 0)
         cached = u.get("cached_input_tokens", 0)
+        written = u.get("cache_write_input_tokens", 0)
         usage = UsageStats(
-            input_tokens=raw_input - cached,
+            input_tokens=max(raw_input - cached - written, 0),
             output_tokens=u.get("output_tokens", 0),
             cache_read_tokens=cached,
-            cache_write_tokens=0,
+            cache_write_tokens=written,
         )
-        usage.cost_usd = compute_cost("codex", self._model or "", usage)
+        usage.cost_usd = compute_cost("codex", self._effective_model, usage)
         return usage
 
     # ------------------------------------------------------------------
@@ -587,7 +670,7 @@ class CodexSession(ProviderSession):
     def trajectory(self) -> Trajectory:
         return Trajectory(
             agent="codex",
-            model=self._model or "",
+            model=self._effective_model,
             session_id=self._session_id,
             created_at=self._created_at,
             system_prompt=self._system_prompt or "",
