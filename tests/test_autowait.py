@@ -217,7 +217,7 @@ class TestCoreSessionAutoWait:
         result = session.send("hi")
 
         assert result is ok_turn
-        mock_sleep.assert_called_once()
+        assert mock_sleep.call_count >= 1
         assert mock_ps.send.call_count == 2
 
     def test_session_auto_wait_true_by_default(self):
@@ -234,8 +234,15 @@ class TestCoreSessionAutoWait:
         session = Session(mock_ps, auto_wait=False)
         assert session._auto_wait is False
 
-    def test_auto_wait_off_skips_detection(self):
-        """When auto_wait=False, detect_usage_limit is never called."""
+    @patch("caw.agent.time.sleep")
+    def test_auto_wait_off_still_records_the_limit(self, mock_sleep):
+        """auto_wait=False must not wait — but it still reports WHY it stopped.
+
+        Detection runs either way. A caller that handles limits its own way
+        (another account, a re-queue) needs the reset time as data; leaving it to
+        re-parse the provider's prose is what makes every embedder import a
+        provider module.
+        """
         from caw.agent import Session
         from caw.models import TextBlock, Turn
 
@@ -254,7 +261,10 @@ class TestCoreSessionAutoWait:
         result = session.send("hi")
 
         assert result is limit_turn
-        mock_ps.detect_usage_limit.assert_not_called()
+        mock_sleep.assert_not_called()
+        assert result.usage_limit is not None
+        assert result.usage_limit.wait_seconds == 60 * 60
+        assert result.usage_limit.retry_at
 
     @patch("caw.agent.time.sleep")
     def test_auto_wait_sleeps_and_retries(self, mock_sleep):
@@ -278,7 +288,9 @@ class TestCoreSessionAutoWait:
         result = session.send("hi")
 
         assert result is ok_turn
-        mock_sleep.assert_called_once_with(5 * 60)
+        # Slept in slices, totalling the requested wait.
+        assert sum(c.args[0] for c in mock_sleep.call_args_list) == 5 * 60
+        assert all(c.args[0] <= 60 for c in mock_sleep.call_args_list)
         assert mock_ps.send.call_count == 2
         assert mock_ps.send.call_args_list[1][0][0] == _AUTO_WAIT_RESUME_MESSAGE
 
@@ -387,3 +399,177 @@ class TestCodexSessionDetectUsageLimit:
         result = session.detect_usage_limit(turn)
         assert result is not None
         assert result >= 1
+
+
+# ---------------------------------------------------------------------------
+# The usage-limit observer, and the cap
+# ---------------------------------------------------------------------------
+
+
+class TestUsageLimitObserver:
+    """``on_usage_limit`` exists so an account-wide limit can be acted on WHILE
+    the wait runs, not after the process ends. Everything here is about that
+    timing: an embedder running many sessions against one subscription has to
+    stop sending work there at detection, and a return value arriving hours later
+    is no use for it."""
+
+    @staticmethod
+    def _limited_session(wait_minutes=5, **kwargs):
+        from caw.agent import Session, _AUTO_WAIT_RESUME_MESSAGE
+        from caw.models import TextBlock, Turn
+
+        limit_turn = Turn(input="hi", output=[TextBlock(text="limit · resets 3am (UTC)")])
+        ok_turn = Turn(input=_AUTO_WAIT_RESUME_MESSAGE, output=[TextBlock(text="Done!")])
+        mock_ps = MagicMock()
+        mock_ps.send.side_effect = [limit_turn, ok_turn]
+        mock_ps.detect_usage_limit.side_effect = [wait_minutes, None]
+        mock_ps.last_raw_output = ""
+        mock_ps.trajectory = MagicMock()
+        mock_ps._AGENT_NAME = "claude_code"
+        return Session(mock_ps, auto_wait=True, **kwargs), ok_turn
+
+    @patch("caw.agent.time.sleep")
+    def test_the_handler_fires_before_the_first_sleep(self, mock_sleep):
+        calls = []
+        order = []
+        mock_sleep.side_effect = lambda _s: order.append("sleep")
+
+        def handler(limit, remaining):
+            order.append("notify")
+            calls.append((limit, remaining))
+
+        session, ok_turn = self._limited_session(on_usage_limit=handler)
+        assert session.send("hi") is ok_turn
+        assert order[0] == "notify", "an embedder must learn of the limit before we start waiting"
+        assert calls[0][1] == 5 * 60, "the first call carries the whole wait"
+        assert calls[0][0].provider == "claude_code"
+        assert calls[0][0].retry_at
+
+    @patch("caw.agent.time.sleep")
+    def test_the_handler_fires_again_as_the_wait_runs_down(self, mock_sleep):
+        seen = []
+        session, _ = self._limited_session(wait_minutes=5, on_usage_limit=lambda _l, r: seen.append(r))
+        session.send("hi")
+        assert len(seen) > 1, "a silent multi-hour wait is indistinguishable from a hang"
+        assert seen == sorted(seen, reverse=True), "remaining seconds only go down"
+        assert seen[-1] > 0, "the last report is still a wait; 0 would mean it is over"
+
+    @patch("caw.agent.time.sleep")
+    def test_a_raising_handler_does_not_lose_the_session(self, mock_sleep):
+        def handler(_limit, _remaining):
+            raise RuntimeError("embedder's redis is down")
+
+        session, ok_turn = self._limited_session(on_usage_limit=handler)
+        assert session.send("hi") is ok_turn, "the wait must survive a broken handler"
+
+    @patch("caw.agent.time.sleep")
+    def test_no_handler_is_fine(self, mock_sleep):
+        session, ok_turn = self._limited_session()
+        assert session.send("hi") is ok_turn
+
+
+class TestUsageWaitCap:
+    """``max_usage_wait`` hands the decision back rather than parking a container
+    for a reset that was misread."""
+
+    @staticmethod
+    def _session(wait_minutes, **kwargs):
+        """One limited turn, then a clean one.
+
+        The recovery turn is not optional: a detector that reports a limit on
+        EVERY turn makes the auto-wait loop spin forever once the sleep is
+        mocked, which is a broken fixture rather than a test of anything.
+        """
+        from caw.agent import Session, _AUTO_WAIT_RESUME_MESSAGE
+        from caw.models import TextBlock, Turn
+
+        limit_turn = Turn(input="hi", output=[TextBlock(text="limit · resets 3am (UTC)")])
+        ok_turn = Turn(input=_AUTO_WAIT_RESUME_MESSAGE, output=[TextBlock(text="Done!")])
+        mock_ps = MagicMock()
+        mock_ps.send.side_effect = [limit_turn, ok_turn]
+        mock_ps.detect_usage_limit.side_effect = [wait_minutes, None]
+        mock_ps.last_raw_output = ""
+        mock_ps.trajectory = MagicMock()
+        return Session(mock_ps, auto_wait=True, **kwargs)
+
+    @patch("caw.agent.time.sleep")
+    def test_a_wait_over_the_cap_raises_instead_of_sleeping(self, mock_sleep):
+        from caw.agent import UsageWaitTooLong
+
+        session = self._session(600, max_usage_wait=3600)
+        with pytest.raises(UsageWaitTooLong) as exc:
+            session.send("hi")
+        mock_sleep.assert_not_called()
+        assert exc.value.limit.wait_seconds == 600 * 60
+        assert exc.value.cap_seconds == 3600
+
+    @patch("caw.agent.time.sleep")
+    def test_the_handler_still_hears_about_a_capped_wait(self, mock_sleep):
+        from caw.agent import UsageWaitTooLong
+
+        seen = []
+        session = self._session(600, max_usage_wait=60, on_usage_limit=lambda limit, _r: seen.append(limit))
+        with pytest.raises(UsageWaitTooLong):
+            session.send("hi")
+        assert len(seen) == 1, "the account is limited whether or not WE choose to wait on it"
+
+    @patch("caw.agent.time.sleep")
+    def test_a_wait_inside_the_cap_is_unaffected(self, mock_sleep):
+        session = self._session(5, max_usage_wait=3600)
+        session.send("hi")
+        assert sum(c.args[0] for c in mock_sleep.call_args_list) == 5 * 60
+
+    def test_no_cap_by_default(self, monkeypatch):
+        from caw.agent import Session
+
+        monkeypatch.delenv("CAW_MAX_USAGE_WAIT", raising=False)
+        assert Session(MagicMock())._max_usage_wait is None
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [("7200", 7200), ("", None), ("nonsense", None), ("0", None), ("-5", None)],
+    )
+    def test_the_cap_reads_from_the_environment(self, monkeypatch, raw, expected):
+        """A typo must read as "no cap", never as "never wait"."""
+        from caw.agent import _env_max_usage_wait
+
+        if raw:
+            monkeypatch.setenv("CAW_MAX_USAGE_WAIT", raw)
+        else:
+            monkeypatch.delenv("CAW_MAX_USAGE_WAIT", raising=False)
+        assert _env_max_usage_wait() == expected
+
+
+class TestUsageLimitOnTheRecord:
+    """The limit is data on the turn, and survives a round trip to disk."""
+
+    def test_a_clean_turn_serialises_exactly_as_before(self):
+        from caw.models import TextBlock, Turn
+
+        turn = Turn(input="hi", output=[TextBlock(text="ok")])
+        assert "usage_limit" not in turn.to_dict()
+
+    def test_a_limit_round_trips(self):
+        from caw.models import TextBlock, Turn, UsageLimit
+
+        turn = Turn(
+            input="hi",
+            output=[TextBlock(text="ok")],
+            usage_limit=UsageLimit(wait_seconds=300, retry_at="2026-01-01T00:00:00+00:00", provider="claude_code"),
+        )
+        back = Turn.from_dict(turn.to_dict())
+        assert back.usage_limit == turn.usage_limit
+
+    def test_a_trajectory_lists_every_limit_it_hit(self):
+        from caw.models import Trajectory, Turn, UsageLimit
+
+        traj = Trajectory(
+            agent="claude_code",
+            turns=[
+                Turn(input="a", usage_limit=UsageLimit(wait_seconds=60)),
+                Turn(input="b"),
+                Turn(input="c", usage_limit=UsageLimit(wait_seconds=120)),
+            ],
+        )
+        assert [limit.wait_seconds for limit in traj.usage_limits] == [60, 120]
+        assert traj.usage_limited is False, "hitting a limit mid-run is not ending against one"

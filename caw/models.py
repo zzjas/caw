@@ -161,6 +161,56 @@ class UsageStats:
         )
 
 
+@dataclass(frozen=True)
+class UsageLimit:
+    """A provider's "you have spent your quota" report, as data.
+
+    Provider-neutral on purpose. Every CLI says this in its own prose, and an
+    embedder that has to re-read that prose to act on it ends up importing a
+    provider module and matching strings — which is the wrong shape for what it
+    actually wants to know: how long, and until when.
+
+    Two readings of one wait, kept because they fail differently.
+    ``wait_seconds`` is the delay, and is what the sleep uses. ``retry_at`` is
+    that delay resolved against the clock at detection, which is what survives
+    being written to a shared store and read by another process — a duration read
+    ten minutes later is ten minutes wrong.
+
+    **Neither is the provider's literal reset time.** Both come from
+    ``detect_usage_limit``, which folds the parsed reset together with a safety
+    buffer and, for a message it recognises but cannot parse, a flat default — so
+    what this carries is *when we intend to try again*, and it is named for that.
+    Separating the provider's own reset from the buffer applied to it needs a
+    typed provider hook that reports the two apart; until then, do not read this
+    as a fact the provider stated.
+    """
+
+    wait_seconds: int
+    #: ISO-8601 UTC: the instant the delay above lands on, fixed at detection.
+    retry_at: str = ""
+    #: The provider session that reported it (``claude_code``, ``codex``, …).
+    provider: str = ""
+    #: The message it was read out of, for a human reading a log.
+    raw: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wait_seconds": self.wait_seconds,
+            "retry_at": self.retry_at,
+            "provider": self.provider,
+            "raw": self.raw,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> UsageLimit:
+        return cls(
+            wait_seconds=d.get("wait_seconds", 0),
+            retry_at=d.get("retry_at", ""),
+            provider=d.get("provider", ""),
+            raw=d.get("raw", ""),
+        )
+
+
 @dataclass
 class Turn:
     """A single turn: user sends a message, agent responds."""
@@ -182,6 +232,11 @@ class Turn:
     #: failure existed only as a log line — so a caller deriving an outcome
     #: from the return value derived a success.
     failure_reason: str | None = None
+    #: The provider's usage-limit report, when this turn hit one — ``None``
+    #: otherwise. Set whether or not auto-wait then slept on it, because the
+    #: two facts are separate: that the quota ran out is worth recording even
+    #: when the session went on to recover from it by waiting.
+    usage_limit: UsageLimit | None = None
 
     @property
     def result(self) -> str:
@@ -212,16 +267,20 @@ class Turn:
         # byte-for-byte as it did before this field existed.
         if self.failure_reason is not None:
             d["failure_reason"] = self.failure_reason
+        if self.usage_limit is not None:
+            d["usage_limit"] = self.usage_limit.to_dict()
         return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Turn:
+        limit = d.get("usage_limit")
         return cls(
             input=d.get("input", ""),
             output=[_block_from_dict(b) for b in d.get("output", [])],
             usage=UsageStats.from_dict(d.get("usage", {})),
             duration_ms=d.get("duration_ms", 0),
             failure_reason=d.get("failure_reason"),
+            usage_limit=UsageLimit.from_dict(limit) if limit else None,
         )
 
 
@@ -293,6 +352,17 @@ class Trajectory:
         For auditing a whole run; ``ended_on_failure`` is the outcome question.
         """
         return [t for t in self.turns if t.failed]
+
+    @property
+    def usage_limits(self) -> list[UsageLimit]:
+        """Every usage limit this run hit, in order.
+
+        A list and not a flag, because a long run may hit one more than once and
+        the interesting number is how much of its wall-clock went on waiting.
+        ``usage_limited`` stays the separate question of whether it *ended*
+        against one.
+        """
+        return [t.usage_limit for t in self.turns if t.usage_limit is not None]
 
     @property
     def total_usage(self) -> UsageStats:

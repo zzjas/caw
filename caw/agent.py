@@ -18,7 +18,17 @@ from typing import TYPE_CHECKING, Any
 
 from caw.display import get_global_display
 from caw.logger import AgentLogger
-from caw.models import AgentSpec, InteractiveResult, MCPServer, ModelTier, ToolGroup, ToolUse, Trajectory, Turn
+from caw.models import (
+    AgentSpec,
+    InteractiveResult,
+    MCPServer,
+    ModelTier,
+    ToolGroup,
+    ToolUse,
+    Trajectory,
+    Turn,
+    UsageLimit,
+)
 from caw.provider import Provider, ProviderSession
 from caw.storage import SessionStore
 from caw.toolkit import ToolKit
@@ -40,19 +50,66 @@ logger = logging.getLogger(__name__)
 #   CAW_MODEL     — Model name passed to the provider (e.g. "opus", "gpt-5.5")
 #   CAW_EFFORT    — Reasoning effort level (e.g. "high", "medium", "low")
 #   CAW_AUTOWAIT  — Auto-wait on usage limit ("1"=on, "0"/"false"=off; default on)
+#   CAW_MAX_USAGE_WAIT — Cap on one auto-wait, in seconds (unset = no cap)
 # ---------------------------------------------------------------------------
 DEFAULT_PROVIDER = "claude_code"
 CAW_PROVIDER = "CAW_PROVIDER"
 CAW_MODEL = "CAW_MODEL"
 CAW_EFFORT = "CAW_EFFORT"
 CAW_AUTOWAIT = "CAW_AUTOWAIT"
+CAW_MAX_USAGE_WAIT = "CAW_MAX_USAGE_WAIT"
 
 _PROVIDER_REGISTRY: dict[str, type[Provider]] = {}
 
 _AUTO_WAIT_RESUME_MESSAGE = "Usage limit reached earlier, now you may continue the work."
 
+#: How often an auto-wait wakes up to report progress. The wait itself can be
+#: hours, and a single ``time.sleep`` of that length is indistinguishable from a
+#: hung process to anything watching from outside — which is the one reading an
+#: embedder most needs while it holds a worker slot open.
+_AUTO_WAIT_TICK_SEC = 60.0
+
 # Must match caw.mcp._TRAJ_MARKER_PREFIX / _SUFFIX
 _TRAJ_MARKER_RE = re.compile(r"\n<!-- caw_traj:([\w-]+) -->$")
+
+
+class UsageWaitTooLong(RuntimeError):
+    """An auto-wait was asked for longer than the configured cap.
+
+    Raised instead of sleeping, so an embedder that would rather recover its own
+    way — re-queue the work, move it to another account — gets the decision back
+    rather than having a container parked for it. Carries the limit so the
+    handler has the retry time without re-reading any prose.
+
+    Only reachable with ``max_usage_wait`` set; unset, nothing raises and a wait
+    is a wait however long the provider asks for.
+    """
+
+    def __init__(self, limit: UsageLimit, cap_seconds: int) -> None:
+        super().__init__(
+            f"usage limit asks for {limit.wait_seconds}s (until {limit.retry_at}), "
+            f"over the {cap_seconds}s auto-wait cap"
+        )
+        self.limit = limit
+        self.cap_seconds = cap_seconds
+
+
+def _env_max_usage_wait() -> int | None:
+    """``CAW_MAX_USAGE_WAIT`` in seconds, or None for no cap.
+
+    Unparseable or non-positive reads as unset rather than as zero: a typo that
+    silently turned every wait into an immediate failure would be worse than the
+    cap not applying.
+    """
+    raw = os.environ.get(CAW_MAX_USAGE_WAIT, "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = int(raw)
+    except ValueError:
+        logger.warning("%s=%r is not an integer; ignoring the auto-wait cap", CAW_MAX_USAGE_WAIT, raw)
+        return None
+    return seconds if seconds > 0 else None
 
 
 def register_provider(name: str, cls: type[Provider]) -> None:
@@ -277,12 +334,21 @@ class Session:
         metadata: dict[str, Any] | None = None,
         logger: AgentLogger | None = None,
         fallback_build: Callable[[], ProviderSession | None] | None = None,
+        on_usage_limit: Callable[[UsageLimit, int], None] | None = None,
+        max_usage_wait: int | None = None,
     ) -> None:
         self._session = provider_session
         self._store = store
         self._subagent_traj_dir = subagent_traj_dir
         self._tool_handles = tool_handles or []
         self._auto_wait = auto_wait
+        # Called when a usage limit is detected, BEFORE the wait begins, and
+        # again on each tick of it with the seconds left. An embedder running
+        # many sessions against one account needs the first call to stop sending
+        # more work there, which it cannot learn from a return value that only
+        # arrives hours later.
+        self._on_usage_limit = on_usage_limit
+        self._max_usage_wait = max_usage_wait
         self._metadata: dict[str, Any] = dict(metadata) if metadata else {}
         self._readonly = False
         self._send_lock = threading.Lock()
@@ -372,22 +438,95 @@ class Session:
         if self._store is not None:
             self._store.append_turn(turn, self.trajectory, raw_output=self._session.last_raw_output)
 
-    def _wait_for_limit(self, wait_minutes: int) -> None:
-        logger.warning("Usage limit reached. Auto-waiting %s min before resuming.", wait_minutes)
+    def _build_usage_limit(self, turn: Turn, wait_minutes: int) -> UsageLimit:
+        """Resolve the wait against the clock, once, here.
+
+        Done at detection rather than at read time: a caller that stores this and
+        compares it later needs an instant, and re-deriving one from a duration
+        is wrong by however long the store sat unread.
+
+        The minutes arrive already carrying ``detect_usage_limit``'s buffer and
+        default, which is why the field is ``retry_at`` and not the provider's
+        reset — see ``UsageLimit``.
+        """
+        seconds = max(0, int(wait_minutes * 60))
+        retry_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+        return UsageLimit(
+            wait_seconds=seconds,
+            retry_at=retry_at.isoformat(timespec="seconds"),
+            provider=getattr(self._session, "_AGENT_NAME", "") or "",
+            raw=(turn.result or turn.failure_reason or "")[:2000],
+        )
+
+    def _notify_usage_limit(self, limit: UsageLimit, remaining: int) -> None:
+        """Hand the limit to the embedder. Never let its handler end the run.
+
+        An embedder uses this to do something account-wide — pause its own
+        scheduler, mark a shared cooldown — which is work the agent has no part
+        in and must not be taken down by. A broken handler is logged and the wait
+        goes on, because the alternative is losing a session that was about to
+        recover on its own.
+        """
+        if self._on_usage_limit is None:
+            return
+        try:
+            self._on_usage_limit(limit, remaining)
+        except Exception:  # noqa: BLE001
+            logger.warning("on_usage_limit handler raised; continuing the wait", exc_info=True)
+
+    def _wait_for_limit(self, limit: UsageLimit) -> None:
+        """Sleep out a usage limit, in slices, announcing each one.
+
+        Sliced rather than one long ``time.sleep`` so the embedder's handler is
+        called again as the wait runs down: a worker slot held for four hours in
+        total silence reads exactly like a hang, and the only thing that
+        distinguishes them is somebody saying so periodically.
+        """
+        seconds = limit.wait_seconds
+        if self._max_usage_wait is not None and seconds > self._max_usage_wait:
+            logger.warning(
+                "Usage limit asks for %ss, longer than the %ss cap; not waiting.",
+                seconds,
+                self._max_usage_wait,
+            )
+            self._notify_usage_limit(limit, 0)
+            raise UsageWaitTooLong(limit, self._max_usage_wait)
+        logger.warning(
+            "Usage limit reached. Auto-waiting %s min (until %s) before resuming.",
+            round(seconds / 60),
+            limit.retry_at,
+        )
         display = get_global_display()
-        if display:
-            display.on_metadata(auto_wait=f"sleeping {wait_minutes}min until limit resets")
-        time.sleep(wait_minutes * 60)
+        # Counted down by what was slept rather than read off the clock, so the
+        # number of slices is a function of the wait alone. The provider's
+        # estimate already carries a safety buffer, which is more slack than any
+        # drift this could accumulate — and a clock-driven loop cannot be tested
+        # without also controlling the clock.
+        remaining = float(seconds)
+        self._notify_usage_limit(limit, int(remaining))
+        while remaining > 0:
+            if display:
+                display.on_metadata(auto_wait=f"sleeping {round(remaining / 60)}min until limit resets")
+            nap = min(_AUTO_WAIT_TICK_SEC, remaining)
+            time.sleep(nap)
+            remaining -= nap
+            if remaining > 0:
+                self._notify_usage_limit(limit, int(remaining))
 
     def _send_with_autowait(self, message: str) -> Turn:
         """Normal send path: persist each turn, auto-wait on usage limits."""
         current_message = message
         while True:
             turn = self._raw_turn(current_message)
-            self._persist_turn(turn)
-            wait = self._session.detect_usage_limit(turn) if self._auto_wait else None
+            wait = self._session.detect_usage_limit(turn)
             if wait is not None:
-                self._wait_for_limit(wait)
+                # Recorded on the turn whether or not we wait on it: that the
+                # quota ran out is a fact about the run, and an embedder that
+                # turned auto-wait off still wants it without re-reading prose.
+                turn.usage_limit = self._build_usage_limit(turn, wait)
+            self._persist_turn(turn)
+            if wait is not None and self._auto_wait:
+                self._wait_for_limit(turn.usage_limit)
                 current_message = _AUTO_WAIT_RESUME_MESSAGE
                 continue
             return turn
@@ -413,6 +552,7 @@ class Session:
             # A usage-limited first turn → prefer switching providers over waiting.
             wait = self._session.detect_usage_limit(turn)
             if wait is not None:
+                turn.usage_limit = self._build_usage_limit(turn, wait)
                 nxt = self._fallback_build() if self._fallback_build else None
                 if nxt is not None:
                     self._swap_session(nxt)
@@ -421,7 +561,7 @@ class Session:
                 self._committed = True
                 self._persist_turn(turn)
                 if self._auto_wait:
-                    self._wait_for_limit(wait)
+                    self._wait_for_limit(turn.usage_limit)
                     return self._send_with_autowait(_AUTO_WAIT_RESUME_MESSAGE)
                 return turn
 
@@ -844,7 +984,7 @@ class Agent:
         through it, in addition to the console ``Display``. See ``caw.logger``.
         """
         base = {**self._kwargs, **kwargs}
-        auto_wait, session_metadata, logger = self._pop_session_opts(base)
+        auto_wait, session_metadata, logger, wait_opts = self._pop_session_opts(base)
 
         # Generate session_id early so the JSONL path is known before MCP configs
         session_id: str | None = None
@@ -888,6 +1028,7 @@ class Agent:
             metadata=session_metadata,
             logger=logger,
             fallback_build=_fallback_build if remaining else None,
+            **wait_opts,
         )
 
         if traj_path is not None:
@@ -960,7 +1101,7 @@ class Agent:
         assert resume_provider is not None  # set on both branches by this point
 
         base = {**self._kwargs, **kwargs}
-        auto_wait, session_metadata, logger = self._pop_session_opts(base)
+        auto_wait, session_metadata, logger, wait_opts = self._pop_session_opts(base)
 
         if self._data_dir:
             store = SessionStore(self._data_dir, session_id, resume=True)
@@ -986,6 +1127,7 @@ class Agent:
             auto_wait=auto_wait,
             metadata=session_metadata,
             logger=logger,
+            **wait_opts,
         )
         # Fresh on-disk session (data_dir set but nothing persisted yet): seed
         # the metadata line like start_session does.
@@ -993,20 +1135,30 @@ class Agent:
             store.write_metadata(session.trajectory)
         return session
 
-    def _pop_session_opts(self, merged: dict[str, Any]) -> tuple[bool, dict[str, Any], AgentLogger | None]:
+    def _pop_session_opts(
+        self, merged: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any], AgentLogger | None, dict[str, Any]]:
         """Strip Session-only kwargs out of *merged*.
 
-        Returns ``(auto_wait, session_metadata, logger)``.  Model-tier and tool
-        resolution are deferred to `_provider_session_kwargs` so they can
-        be applied per provider (each maps tiers/tools differently).
+        Returns ``(auto_wait, session_metadata, logger, wait_opts)``.  Model-tier
+        and tool resolution are deferred to `_provider_session_kwargs` so they
+        can be applied per provider (each maps tiers/tools differently).
+
+        ``wait_opts`` carries what shapes an auto-wait — the observer and the cap
+        — as a dict rather than two more positional returns, so adding a third
+        knob later is not a change at every call site.
         """
         auto_wait = merged.pop("auto_wait", True)
         session_metadata: dict[str, Any] = merged.pop("metadata", {})
         logger: AgentLogger | None = merged.pop("logger", None) or self._logger
+        wait_opts = {
+            "on_usage_limit": merged.pop("on_usage_limit", None),
+            "max_usage_wait": merged.pop("max_usage_wait", _env_max_usage_wait()),
+        }
         # Agent-level metadata as base, session kwargs override
         if self._metadata:
             session_metadata = {**self._metadata, **session_metadata}
-        return auto_wait, session_metadata, logger
+        return auto_wait, session_metadata, logger, wait_opts
 
     def _provider_session_kwargs(
         self,
