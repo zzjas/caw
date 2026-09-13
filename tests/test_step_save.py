@@ -47,6 +47,7 @@ def _make_provider_session(
     mock_ps.set_step_callback.side_effect = _set_cb
     mock_ps.send.side_effect = _send
     mock_ps.detect_usage_limit.return_value = None
+    mock_ps.get_usage_limit.return_value = None
     mock_ps.last_raw_output = ""
     # Return a fresh Trajectory each time (matching real provider behavior)
     type(mock_ps).trajectory = property(lambda self: _make_traj())

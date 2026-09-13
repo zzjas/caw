@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass, field
-from typing import Any, Union
+from typing import Any, Literal, Union
 
 
 class ModelTier(enum.Enum):
@@ -161,6 +161,18 @@ class UsageStats:
         )
 
 
+#: Which quota a provider reported as spent. ``session`` is the rolling
+#: few-hour window, ``weekly`` the subscription's week, and ``unknown`` is what
+#: an unrecognised phrasing gets — honest rather than guessed.
+LimitKind = Literal["session", "weekly", "unknown"]
+
+#: Whether a limit's timing was read out of the provider's message
+#: (``parsed``) or is a flat default (``estimated``). Two values, not four: no
+#: provider yet emits structured timing, and a reader should not have to
+#: handle branches nothing can produce. Widen it when one does.
+TimingSource = Literal["parsed", "estimated"]
+
+
 @dataclass(frozen=True)
 class UsageLimit:
     """A provider's "you have spent your quota" report, as data.
@@ -168,7 +180,7 @@ class UsageLimit:
     Provider-neutral on purpose. Every CLI says this in its own prose, and an
     embedder that has to re-read that prose to act on it ends up importing a
     provider module and matching strings — which is the wrong shape for what it
-    actually wants to know: how long, and until when.
+    actually wants to know: which limit, how long, and how sure.
 
     Two readings of one wait, kept because they fail differently.
     ``wait_seconds`` is the delay, and is what the sleep uses. ``retry_at`` is
@@ -176,13 +188,16 @@ class UsageLimit:
     being written to a shared store and read by another process — a duration read
     ten minutes later is ten minutes wrong.
 
-    **Neither is the provider's literal reset time.** Both come from
-    ``detect_usage_limit``, which folds the parsed reset together with a safety
-    buffer and, for a message it recognises but cannot parse, a flat default — so
-    what this carries is *when we intend to try again*, and it is named for that.
-    Separating the provider's own reset from the buffer applied to it needs a
-    typed provider hook that reports the two apart; until then, do not read this
-    as a fact the provider stated.
+    **Neither is the provider's literal reset time.** Both fold the parsed reset
+    together with a safety buffer and, for a message the provider recognises but
+    cannot time, a flat default — so what they carry is *when we intend to try
+    again*, and they are named for that. The provider's own claim is
+    ``resets_at``, with no buffer in it and empty when the message stated none;
+    ``timing_source`` says whether the wait is a reading or a guess, and
+    ``kind`` says which quota ran out. Those three are what let a caller judge
+    the number rather than take it on trust: a session limit clears within
+    hours and is worth sleeping through in place, while a weekly limit may be
+    days out, where parking a worker is almost always the wrong call.
     """
 
     wait_seconds: int
@@ -192,6 +207,19 @@ class UsageLimit:
     provider: str = ""
     #: The message it was read out of, for a human reading a log.
     raw: str = ""
+    #: WHICH quota ran out. Read from the provider's phrasing, never inferred
+    #: from the duration: a session limit hit as a window opens is a ~5-hour
+    #: wait and a weekly limit hit on its last day a ~2-hour one, so the ranges
+    #: overlap and a duration cannot classify.
+    kind: LimitKind = "unknown"
+    #: Whether ``wait_seconds`` was read out of the message or is a default. An
+    #: embedder deciding whether to park a worker for days needs to know it is
+    #: acting on a guess.
+    timing_source: TimingSource = "estimated"
+    #: The provider's own reset instant, ISO-8601 UTC, with NO buffer folded in.
+    #: Empty when the message carried none. This is the field to trust as a
+    #: statement about the provider; ``retry_at`` is when *we* intend to try.
+    resets_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -199,15 +227,26 @@ class UsageLimit:
             "retry_at": self.retry_at,
             "provider": self.provider,
             "raw": self.raw,
+            "kind": self.kind,
+            "timing_source": self.timing_source,
+            "resets_at": self.resets_at,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> UsageLimit:
+        # A record written before ``kind`` / ``timing_source`` / ``resets_at``
+        # existed loads with the defaults, which are true statements about it:
+        # the kind was never recorded and the timing cannot be vouched for.
+        # Deliberately NOT back-inferred from ``raw`` — a reader could not tell
+        # a reconstructed classification from a recorded one.
         return cls(
             wait_seconds=d.get("wait_seconds", 0),
             retry_at=d.get("retry_at", ""),
             provider=d.get("provider", ""),
             raw=d.get("raw", ""),
+            kind=d.get("kind", "unknown"),
+            timing_source=d.get("timing_source", "estimated"),
+            resets_at=d.get("resets_at", ""),
         )
 
 

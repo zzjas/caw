@@ -137,6 +137,38 @@ By default, when a provider reports a usage limit mid-session, `send()` sleeps u
 resets and then resumes automatically — transparently to you. Disable it per agent with
 `Agent(..., auto_wait=False)` or globally with `CAW_AUTOWAIT=0`.
 
+Whether or not it waits, the limit is recorded on the turn as data (`turn.usage_limit`, a
+`caw.models.UsageLimit`) and handed to an `on_usage_limit(limit, remaining_seconds)` callback
+before the wait starts and periodically while it runs — so an embedder running many sessions
+against one account can stop sending work there at detection, not hours later:
+
+```python
+def on_limit(limit, remaining):
+    if limit.kind == "weekly":  # days out: re-queue the work rather than park a worker
+        scheduler.pause_account(until=limit.resets_at)
+    guess = " (a guess)" if limit.timing_source == "estimated" else ""
+    print(f"{limit.kind} limit, {remaining // 60} min left{guess}")
+
+session = agent.start_session(on_usage_limit=on_limit, max_usage_wait=6 * 3600)
+```
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | `session` (the rolling few-hour window), `weekly` (the subscription's week), or `unknown`. Read from the provider's wording, never inferred from the duration — a long session wait and a short weekly one overlap. |
+| `wait_seconds` / `retry_at` | How long caw intends to wait, and that delay resolved against the clock at detection. Both include a safety buffer, and are a flat default when the message could not be timed. |
+| `timing_source` | `parsed` when the reset was read out of the message; `estimated` when the wait is the default. Treat an estimated wait as a guess, not a fact. |
+| `resets_at` | The provider's own reset instant, ISO-8601 UTC, with no buffer. Empty when the message stated none. |
+| `provider`, `raw` | Which provider reported it, and the message it was read from. |
+
+`max_usage_wait` (or `CAW_MAX_USAGE_WAIT`, in seconds) caps a single wait: a limit asking for
+longer raises `caw.agent.UsageWaitTooLong` instead of sleeping, carrying the `UsageLimit` so a
+handler can branch on `kind`. Claude Code's weekly limit is timed honestly — days, not a
+one-hour default — so with a cap set, a weekly limit that used to be silently slept through an
+hour at a time now raises. That is the cap doing its job.
+
+Providers that only implement the older integer hook, `detect_usage_limit`, still work: their
+limits arrive with `kind="unknown"` and `timing_source="estimated"`.
+
 ## Persistence and resuming
 
 Pass `data_dir=` to persist a session to disk, and grab a `resume_handle` to continue it later

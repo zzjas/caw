@@ -2,20 +2,42 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from caw.models import TextBlock, Turn, UsageLimit
+from caw.provider import ProviderSession
 from caw.providers.claude_code import (
     _DEFAULT_WAIT_MINUTES,
+    ClaudeCodeSession,
     _parse_reset_minutes,
     detect_usage_limit,
+    read_usage_limit,
 )
 from caw.providers.codex import (
     _DEFAULT_WAIT_MINUTES as _CODEX_DEFAULT_WAIT_MINUTES,
+    CodexSession,
     _parse_codex_reset_minutes,
     detect_codex_usage_limit,
+    read_codex_usage_limit,
 )
+
+#: The two limits Claude Code emits, as captured live on one account two days
+#: apart. Everything about telling them apart is tested against these strings.
+_SESSION_MSG = "You've hit your session limit · resets 4:50pm (UTC)"
+_WEEKLY_MSG = "You've hit your weekly limit · resets Sep 17, 11am (UTC)"
+
+#: A fixed clock for the parser tests: a Sunday morning, four days before the
+#: weekly reset above and seven hours before the session one.
+_NOW = datetime(2026, 9, 13, 10, 0, tzinfo=timezone.utc)
+
+
+def _limit(minutes: int, **fields) -> UsageLimit:
+    """What a provider's typed hook hands the wrapper for a *minutes*-long wait."""
+    return UsageLimit(wait_seconds=minutes * 60, **fields)
 
 
 # ---------------------------------------------------------------------------
@@ -208,8 +230,8 @@ class TestCoreSessionAutoWait:
 
         mock_ps = MagicMock()
         mock_ps.send.side_effect = [limit_turn, ok_turn]
-        # Simulate CodexSession.detect_usage_limit behaviour
-        mock_ps.detect_usage_limit.side_effect = lambda t: detect_codex_usage_limit(t.result)
+        # The real codex detection, on a mocked transport.
+        mock_ps.get_usage_limit.side_effect = CodexSession(mcp_servers=[]).get_usage_limit
         mock_ps.last_raw_output = ""
         mock_ps.trajectory = MagicMock()
 
@@ -253,7 +275,7 @@ class TestCoreSessionAutoWait:
 
         mock_ps = MagicMock()
         mock_ps.send.return_value = limit_turn
-        mock_ps.detect_usage_limit.return_value = 60
+        mock_ps.get_usage_limit.return_value = _limit(60)
         mock_ps.last_raw_output = ""
         mock_ps.trajectory = MagicMock()
 
@@ -280,7 +302,7 @@ class TestCoreSessionAutoWait:
 
         mock_ps = MagicMock()
         mock_ps.send.side_effect = [limit_turn, ok_turn]
-        mock_ps.detect_usage_limit.side_effect = [5, None]
+        mock_ps.get_usage_limit.side_effect = [_limit(5), None]
         mock_ps.last_raw_output = ""
         mock_ps.trajectory = MagicMock()
 
@@ -416,13 +438,12 @@ class TestUsageLimitObserver:
     @staticmethod
     def _limited_session(wait_minutes=5, **kwargs):
         from caw.agent import Session, _AUTO_WAIT_RESUME_MESSAGE
-        from caw.models import TextBlock, Turn
 
         limit_turn = Turn(input="hi", output=[TextBlock(text="limit · resets 3am (UTC)")])
         ok_turn = Turn(input=_AUTO_WAIT_RESUME_MESSAGE, output=[TextBlock(text="Done!")])
         mock_ps = MagicMock()
         mock_ps.send.side_effect = [limit_turn, ok_turn]
-        mock_ps.detect_usage_limit.side_effect = [wait_minutes, None]
+        mock_ps.get_usage_limit.side_effect = [_limit(wait_minutes), None]
         mock_ps.last_raw_output = ""
         mock_ps.trajectory = MagicMock()
         mock_ps._AGENT_NAME = "claude_code"
@@ -481,13 +502,12 @@ class TestUsageWaitCap:
         mocked, which is a broken fixture rather than a test of anything.
         """
         from caw.agent import Session, _AUTO_WAIT_RESUME_MESSAGE
-        from caw.models import TextBlock, Turn
 
         limit_turn = Turn(input="hi", output=[TextBlock(text="limit · resets 3am (UTC)")])
         ok_turn = Turn(input=_AUTO_WAIT_RESUME_MESSAGE, output=[TextBlock(text="Done!")])
         mock_ps = MagicMock()
         mock_ps.send.side_effect = [limit_turn, ok_turn]
-        mock_ps.detect_usage_limit.side_effect = [wait_minutes, None]
+        mock_ps.get_usage_limit.side_effect = [_limit(wait_minutes), None]
         mock_ps.last_raw_output = ""
         mock_ps.trajectory = MagicMock()
         return Session(mock_ps, auto_wait=True, **kwargs)
@@ -573,3 +593,348 @@ class TestUsageLimitOnTheRecord:
         )
         assert [limit.wait_seconds for limit in traj.usage_limits] == [60, 120]
         assert traj.usage_limited is False, "hitting a limit mid-run is not ending against one"
+
+
+# ---------------------------------------------------------------------------
+# read_usage_limit — a weekly limit told apart from a session one
+# ---------------------------------------------------------------------------
+
+
+class TestReadUsageLimit:
+    """The two limits Claude Code emits, read on a fixed clock.
+
+    A weekly limit used to fall through to the flat default because the date in
+    front of its clock did not match, so a reset four days out was reported as
+    a one-hour wait — and auto-wait slept an hour, hit the same wall, and
+    repeated, holding its slot the whole time. Every case here is a synthetic
+    message against ``_NOW``; nothing spends quota or waits.
+    """
+
+    def test_the_session_limit_is_classified_and_parsed(self):
+        r = read_usage_limit(_SESSION_MSG, now=_NOW)
+        assert r.kind == "session"
+        assert r.timing_source == "parsed"
+        assert r.resets_at == datetime(2026, 9, 13, 16, 50, tzinfo=timezone.utc)
+        assert r.wait_minutes == 6 * 60 + 50 + 5
+
+    @pytest.mark.parametrize(
+        "text,hour,minute",
+        [
+            ("You've hit your session limit · resets 4:50pm (UTC)", 16, 50),
+            ("You've hit your session limit · resets 11:50am (UTC)", 11, 50),
+            ("You've hit your session limit · resets 12:50am (UTC)", 0, 50),
+            ("You've hit your usage limit · resets 3am (UTC)", 3, 0),
+        ],
+    )
+    def test_an_undated_message_waits_exactly_what_the_old_code_produced(self, text, hour, minute):
+        """The regression guard on the regex change: making a date optional in
+        front of the clock must not move an undated message's wait by a minute.
+        The old arithmetic is restated here verbatim, on both sides of the
+        next-occurrence rollover."""
+        for now in (_NOW, _NOW.replace(hour=23, minute=59)):
+            reset = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if reset <= now:
+                reset += timedelta(days=1)
+            legacy = max(1, int((reset - now).total_seconds() / 60) + 5)
+            assert read_usage_limit(text, now=now).wait_minutes == legacy
+
+    def test_the_weekly_limit_is_days_out_not_an_hour(self):
+        r = read_usage_limit(_WEEKLY_MSG, now=_NOW)
+        assert r.kind == "weekly"
+        assert r.timing_source == "parsed"
+        assert r.resets_at == datetime(2026, 9, 17, 11, 0, tzinfo=timezone.utc)
+        assert r.wait_minutes == 4 * 24 * 60 + 60 + 5
+        assert r.wait_minutes != _DEFAULT_WAIT_MINUTES, "the bug: a weekly limit reported as the flat default"
+
+    def test_resets_at_carries_no_buffer_and_the_wait_carries_exactly_one(self):
+        r = read_usage_limit(_WEEKLY_MSG, now=_NOW)
+        unbuffered = (r.resets_at - _NOW).total_seconds() / 60
+        assert r.wait_minutes == unbuffered + 5
+
+    def test_a_long_month_name_and_a_named_zone(self):
+        r = read_usage_limit("You've hit your weekly limit · resets September 15, 9:30pm (US/Eastern)", now=_NOW)
+        assert r.kind == "weekly"
+        assert r.timing_source == "parsed"
+        assert r.resets_at == datetime(2026, 9, 16, 1, 30, tzinfo=timezone.utc)
+
+    def test_a_december_reading_of_a_january_reset_lands_next_year(self):
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        r = read_usage_limit("You've hit your weekly limit · resets Jan 2, 9am (UTC)", now=now)
+        assert r.resets_at == datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc)
+        assert r.wait_minutes == 2 * 24 * 60 + 21 * 60 + 5, "not a wait a year in the past"
+
+    def test_a_dated_reset_is_never_rolled_forward_a_day_but_a_bare_clock_still_is(self):
+        """The next-occurrence rule exists because a bare clock time is
+        ambiguous; a date is not, and applying both rules would push a correctly
+        parsed weekly reset 24 hours out."""
+        now = datetime(2026, 9, 13, 12, 0, tzinfo=timezone.utc)
+        dated = read_usage_limit("You've hit your weekly limit · resets Sep 13, 9am (UTC)", now=now)
+        assert dated.resets_at == datetime(2026, 9, 13, 9, 0, tzinfo=timezone.utc)
+        assert dated.wait_minutes == 1, "already past: the floor, not a day's wait"
+        bare = read_usage_limit("You've hit your session limit · resets 9am (UTC)", now=now)
+        assert bare.resets_at == datetime(2026, 9, 14, 9, 0, tzinfo=timezone.utc)
+
+    def test_a_named_zone_across_a_dst_boundary_on_both_shapes(self):
+        """US/Eastern leaves DST at 2am on 1 Nov 2026. The wait is real elapsed
+        time, not the wall-clock difference two datetimes in one zone give."""
+        # 05:00 UTC is 01:00 EDT; 3am that morning is already EST, i.e. 08:00
+        # UTC — three hours away, though the wall clock says two.
+        bare = read_usage_limit(
+            "You've hit your session limit · resets 3am (US/Eastern)",
+            now=datetime(2026, 11, 1, 5, 0, tzinfo=timezone.utc),
+        )
+        assert bare.resets_at == datetime(2026, 11, 1, 8, 0, tzinfo=timezone.utc)
+        assert bare.wait_minutes == 3 * 60 + 5
+        # Read on the 30th (EDT), reset on the 3rd (EST): 9am has moved from
+        # 13:00 UTC to 14:00 UTC in between.
+        dated = read_usage_limit(
+            "You've hit your weekly limit · resets Nov 3, 9am (US/Eastern)",
+            now=datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc),
+        )
+        assert dated.resets_at == datetime(2026, 11, 3, 14, 0, tzinfo=timezone.utc)
+        assert dated.wait_minutes == 4 * 24 * 60 + 2 * 60 + 5
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "You've hit your weekly limit · resets Sep 17, 11am (Mars/Olympus)",  # unknown zone
+            "You've hit your weekly limit · resets Sep 17, 13pm (UTC)",  # malformed clock
+            "You've hit your weekly limit · resets Foo 17, 11am (UTC)",  # not a month
+            "You've hit your weekly limit · resets Sep 32, 11am (UTC)",  # day out of range
+            "You've hit your weekly limit · resets Feb 30, 11am (UTC)",
+            "You've hit your weekly limit and it resets sometime soon",  # no clock at all
+        ],
+    )
+    def test_unreadable_timing_keeps_the_limit_and_the_kind(self, text):
+        r = read_usage_limit(text, now=_NOW)
+        assert r is not None, "a confirmed limit must never be erased by a timing it cannot read"
+        assert r.kind == "weekly", "the kind is read off the phrase and is usable on its own"
+        assert r.timing_source == "estimated"
+        assert r.resets_at is None
+        assert r.wait_minutes == _DEFAULT_WAIT_MINUTES
+
+    def test_detection_width_is_unchanged(self):
+        """A limit phrase with no ``resets`` clause is still not a limit — this
+        plan classifies, it does not widen what counts."""
+        assert read_usage_limit("You've hit your weekly limit.", now=_NOW) is None
+        assert read_usage_limit("You've hit your session limit.", now=_NOW) is None
+        assert read_usage_limit("The timer resets at 3am.", now=_NOW) is None
+
+    def test_unrecognised_phrasing_is_unknown_and_never_inferred_from_the_duration(self):
+        # A four-day wait that never says "weekly" ...
+        long = read_usage_limit("You've hit your usage limit · resets Sep 17, 11am (UTC)", now=_NOW)
+        assert long.kind == "unknown"
+        assert long.wait_minutes > 24 * 60
+        # ... and a two-hour wait that does. The ranges overlap; only the phrase can tell.
+        short = read_usage_limit("You've hit your weekly limit · resets 12pm (UTC)", now=_NOW)
+        assert short.kind == "weekly"
+        assert short.wait_minutes < 3 * 60
+
+    def test_the_integer_face_agrees_with_the_reading(self):
+        for text in (_SESSION_MSG, _WEEKLY_MSG, "limit · resets 3am (Mars/Olympus)"):
+            assert detect_usage_limit(text) == read_usage_limit(text).wait_minutes
+        assert detect_usage_limit("no limit here") is None
+
+
+# ---------------------------------------------------------------------------
+# The typed hook on provider sessions
+# ---------------------------------------------------------------------------
+
+
+class TestGetUsageLimit:
+    """``get_usage_limit`` is what the wrapper acts on; ``detect_usage_limit``
+    stays for callers that want minutes and for providers that never learned
+    the typed hook."""
+
+    def test_the_claude_session_hands_over_the_reading_with_provider_and_raw(self):
+        session = ClaudeCodeSession(mcp_servers=[])
+        limit = session.get_usage_limit(Turn(input="hi", output=[TextBlock(text=_WEEKLY_MSG)]))
+        assert limit.kind == "weekly"
+        assert limit.timing_source == "parsed"
+        assert limit.provider == "claude_code"
+        assert limit.raw == _WEEKLY_MSG
+        assert limit.resets_at.endswith("-09-17T11:00:00+00:00")
+        assert limit.retry_at == "", "resolving the wait against the clock is the wrapper's job"
+        assert session.get_usage_limit(Turn(input="hi", output=[TextBlock(text="hello")])) is None
+
+    def test_claudep_reads_the_terminal_when_the_turn_says_nothing(self):
+        from caw.providers.claudep import ClaudePSession
+
+        session = ClaudePSession(mcp_servers=[])
+        session._last_raw_output = "\x1b[31m" + _WEEKLY_MSG + "\x1b[0m"
+        turn = Turn(input="hi", output=[])
+        limit = session.get_usage_limit(turn)
+        assert limit is not None
+        assert limit.kind == "weekly"
+        assert limit.provider == "claudep"
+        assert limit.raw == _WEEKLY_MSG, "the cleaned terminal, which is where the TUI put it"
+        assert session.detect_usage_limit(turn) == limit.wait_seconds // 60
+
+    def test_a_provider_that_overrides_only_the_integer_hook_still_works(self):
+        class Legacy(ProviderSession):
+            def send(self, message):
+                raise NotImplementedError
+
+            def end(self):
+                raise NotImplementedError
+
+            @property
+            def trajectory(self):
+                raise NotImplementedError
+
+            def detect_usage_limit(self, turn):
+                return 90 if turn.result == "limited" else None
+
+        legacy = Legacy()
+        limit = legacy.get_usage_limit(Turn(input="hi", output=[TextBlock(text="limited")]))
+        assert limit == UsageLimit(wait_seconds=90 * 60, kind="unknown", timing_source="estimated", resets_at="")
+        assert legacy.get_usage_limit(Turn(input="hi", output=[TextBlock(text="fine")])) is None
+
+    def test_codex_reports_an_unknown_kind_and_honest_timing(self):
+        """Codex's wording does not say which quota ran out, so it says so —
+        but whether it read a clock or fell back to the default is not guessed."""
+        msg = "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage or try again at 3:47 PM."
+        now = datetime(2026, 9, 13, 10, 0, tzinfo=timezone.utc)
+        parsed = read_codex_usage_limit(msg, now=now)
+        assert parsed.kind == "unknown"
+        assert parsed.timing_source == "parsed"
+        assert parsed.resets_at is not None
+        assert parsed.wait_minutes == int((parsed.resets_at - now).total_seconds() / 60) + 5
+
+        estimated = read_codex_usage_limit("You've hit your usage limit. Please wait.")
+        assert estimated.kind == "unknown"
+        assert estimated.timing_source == "estimated"
+        assert estimated.resets_at is None
+        assert estimated.wait_minutes == _CODEX_DEFAULT_WAIT_MINUTES
+
+        limit = CodexSession(mcp_servers=[]).get_usage_limit(Turn(input="hi", output=[TextBlock(text=msg)]))
+        assert limit.provider == "codex"
+        assert limit.kind == "unknown"
+        assert limit.timing_source == "parsed"
+
+
+# ---------------------------------------------------------------------------
+# The wrapper: what a weekly limit looks like from the embedder's side
+# ---------------------------------------------------------------------------
+
+#: A four-day weekly limit, as the Claude provider hands it to the wrapper.
+_WEEKLY_LIMIT = UsageLimit(
+    wait_seconds=4 * 24 * 3600,
+    provider="claude_code",
+    raw=_WEEKLY_MSG,
+    kind="weekly",
+    timing_source="parsed",
+    resets_at="2026-09-17T11:00:00+00:00",
+)
+
+
+class TestWeeklyLimitInTheWrapper:
+    """Once a weekly limit is timed honestly, the wrapper has to carry the kind
+    to the embedder, stop pretending a four-day wait is an hour, and not wake
+    five thousand times while it sleeps one out."""
+
+    @staticmethod
+    def _session_with(limit: UsageLimit, **kwargs):
+        from caw.agent import Session, _AUTO_WAIT_RESUME_MESSAGE
+
+        limit_turn = Turn(input="hi", output=[TextBlock(text=limit.raw)])
+        ok_turn = Turn(input=_AUTO_WAIT_RESUME_MESSAGE, output=[TextBlock(text="Done!")])
+        mock_ps = MagicMock()
+        mock_ps.send.side_effect = [limit_turn, ok_turn]
+        mock_ps.get_usage_limit.side_effect = [limit, None]
+        mock_ps.last_raw_output = ""
+        mock_ps.trajectory = MagicMock()
+        return Session(mock_ps, auto_wait=True, **kwargs), limit_turn, ok_turn
+
+    @patch("caw.agent.time.sleep")
+    def test_on_usage_limit_receives_the_kind_on_detection_and_on_every_tick(self, mock_sleep):
+        seen = []
+        session, _, ok_turn = self._session_with(_WEEKLY_LIMIT, on_usage_limit=lambda lim, rem: seen.append((lim, rem)))
+        assert session.send("hi") is ok_turn
+        assert len(seen) > 1
+        assert all(lim.kind == "weekly" for lim, _ in seen)
+        assert all(lim.timing_source == "parsed" for lim, _ in seen)
+        assert all(lim.resets_at == "2026-09-17T11:00:00+00:00" for lim, _ in seen)
+        assert all(lim.retry_at for lim, _ in seen), "resolved against the clock before anyone sees it"
+        assert seen[0][1] == 4 * 24 * 3600
+
+    @patch("caw.agent.time.sleep")
+    def test_a_cap_below_a_weekly_wait_raises_with_the_kind_and_nothing_sleeps(self, mock_sleep):
+        """The behaviour change this fix ships: a caller with a cap used to
+        silently sleep an hour on a weekly limit. Now the cap does its job."""
+        from caw.agent import UsageWaitTooLong
+
+        session, limit_turn, _ = self._session_with(_WEEKLY_LIMIT, max_usage_wait=6 * 3600)
+        with pytest.raises(UsageWaitTooLong) as exc:
+            session.send("hi")
+        mock_sleep.assert_not_called()
+        assert exc.value.limit.kind == "weekly"
+        assert exc.value.limit is limit_turn.usage_limit, "the handler gets the same record the turn carries"
+        assert "weekly limit" in str(exc.value)
+
+    @patch("caw.agent.time.sleep")
+    def test_with_no_cap_the_whole_wait_is_slept_in_scaled_slices(self, mock_sleep):
+        session, _, ok_turn = self._session_with(_WEEKLY_LIMIT)
+        assert session.send("hi") is ok_turn
+        naps = [c.args[0] for c in mock_sleep.call_args_list]
+        assert sum(naps) == 4 * 24 * 3600
+        assert max(naps) <= 900, "never silent for more than a quarter hour"
+        assert len(naps) < 1000, "a four-day wait must not wake ~5,760 times to log a line"
+
+    def test_the_tick_scales_with_the_wait(self):
+        from caw.agent import _auto_wait_tick
+
+        assert _auto_wait_tick(5 * 60) == 60, "minutes: every minute, as before"
+        assert _auto_wait_tick(4 * 3600) == 72, "hours: about two hundred reports"
+        assert _auto_wait_tick(4 * 24 * 3600) == 900, "days: capped at a quarter hour"
+
+    @patch("caw.agent.time.sleep")
+    def test_the_limited_turn_is_persisted_before_sleeping(self, mock_sleep):
+        order = []
+        mock_sleep.side_effect = lambda _s: order.append("sleep")
+        store = MagicMock()
+        store.append_turn.side_effect = lambda turn, _traj, raw_output=None: order.append(
+            ("persist", turn.usage_limit.kind if turn.usage_limit else None)
+        )
+        session, _, ok_turn = self._session_with(_WEEKLY_LIMIT, store=store)
+        assert session.send("hi") is ok_turn
+        assert order[0] == ("persist", "weekly"), "another process must be able to read why the slot is idle"
+        assert "sleep" in order
+
+    @patch("caw.agent.time.sleep")
+    def test_the_log_line_names_the_kind_and_flags_a_guess(self, mock_sleep, caplog):
+        with caplog.at_level(logging.WARNING, logger="caw.agent"):
+            session, _, _ = self._session_with(_WEEKLY_LIMIT)
+            session.send("hi")
+        assert "(weekly limit)" in caplog.text
+        assert "estimated" not in caplog.text
+
+        caplog.clear()
+        guessed = UsageLimit(wait_seconds=3600, raw="weekly limit · resets soon", kind="weekly")
+        with caplog.at_level(logging.WARNING, logger="caw.agent"):
+            session, _, _ = self._session_with(guessed)
+            session.send("hi")
+        assert "(weekly limit, timing estimated)" in caplog.text
+
+    def test_the_real_reading_arrives_on_the_turn_with_retry_at_resolved(self):
+        """End to end through the real Claude detection, with auto-wait off so
+        nothing sleeps: the provider's fields survive the trip and the wrapper
+        adds ``retry_at`` — the wait resolved against now, which lands the
+        buffer past ``resets_at``."""
+        from caw.agent import Session
+
+        limit_turn = Turn(input="hi", output=[TextBlock(text=_SESSION_MSG)])
+        mock_ps = MagicMock()
+        mock_ps.send.return_value = limit_turn
+        mock_ps.get_usage_limit.side_effect = ClaudeCodeSession(mcp_servers=[]).get_usage_limit
+        mock_ps.last_raw_output = ""
+        mock_ps.trajectory = MagicMock()
+
+        limit = Session(mock_ps, auto_wait=False).send("hi").usage_limit
+        assert limit.kind == "session"
+        assert limit.timing_source == "parsed"
+        assert limit.provider == "claude_code"
+        assert limit.raw == _SESSION_MSG
+        assert limit.resets_at.endswith("T16:50:00+00:00")
+        gap = datetime.fromisoformat(limit.retry_at) - datetime.fromisoformat(limit.resets_at)
+        assert timedelta(minutes=4) < gap <= timedelta(minutes=5, seconds=1)

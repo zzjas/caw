@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from caw.logger import AgentLogger
-from caw.models import InteractiveResult, MCPServer, ModelTier, ToolGroup, Trajectory, Turn
+from caw.models import InteractiveResult, MCPServer, ModelTier, ToolGroup, Trajectory, Turn, UsageLimit
 
 if TYPE_CHECKING:
     from caw.health import AuthSignal, ProviderHealth
@@ -40,10 +40,32 @@ class ProviderSession(ABC):
         """Check whether *turn* indicates the provider's usage limit was hit.
 
         Returns the number of minutes to wait before retrying, or ``None``
-        if no limit was detected.  Override in provider subclasses to
-        implement provider-specific detection logic.
+        if no limit was detected.  The legacy integer hook: a provider that
+        can say more — which quota, whether the wait was parsed or guessed,
+        the provider's own reset instant — overrides ``get_usage_limit``
+        instead, and this stays for the callers that only want a number.
         """
         return None
+
+    def get_usage_limit(self, turn: Turn) -> UsageLimit | None:
+        """The provider's usage-limit report for *turn*, as data, or ``None``.
+
+        This is what the wrapper's auto-wait reads. The default adapts the
+        legacy integer hook, so a provider that overrides only
+        ``detect_usage_limit`` keeps working and reports what it honestly can:
+        ``kind="unknown"``, ``timing_source="estimated"``, no reset instant. A
+        provider that knows more overrides this and leaves the integer hook to
+        the callers that still want minutes. The two never call each other in
+        a subclass, so overriding either one alone cannot recurse.
+
+        ``retry_at``, and ``provider`` / ``raw`` when left blank, are filled in
+        by the wrapper at detection — they are facts about the detection (when,
+        by whom, from what text), not about the provider's message.
+        """
+        minutes = self.detect_usage_limit(turn)
+        if minutes is None:
+            return None
+        return UsageLimit(wait_seconds=max(0, int(minutes * 60)))
 
     @property
     def session_id(self) -> str | None:

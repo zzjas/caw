@@ -36,6 +36,7 @@ from caw.models import (
     ToolUse,
     Trajectory,
     Turn,
+    UsageLimit,
     UsageStats,
 )
 from caw.pricing import compute_cost
@@ -43,7 +44,7 @@ from caw.provider import Provider, ProviderSession
 
 # Reuse the process-group teardown shared with the claude_code provider so a
 # leftover descendant can't hold our stdout pipe open and wedge the read.
-from caw.providers.claude_code import _StderrDrain, _terminate_process_group
+from caw.providers.claude_code import _Reading, _StderrDrain, _terminate_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,9 @@ _CODEX_LIMIT_RE = re.compile(
 
 _DEFAULT_WAIT_MINUTES = 60
 
+#: Added to every parsed wait so a retry never lands seconds before the reset.
+_RESET_BUFFER_MINUTES = 5
+
 # Transient stream-retry notices that codex emits as `error` events while it
 # reconnects on its own (e.g. "Reconnecting... 2/5 (stream disconnected before
 # completion: ...)"). These must not abort the turn — codex retries internally
@@ -63,12 +67,16 @@ _DEFAULT_WAIT_MINUTES = 60
 _TRANSIENT_STREAM_ERROR_RE = re.compile(r"^Reconnecting\.{3}\s+\d+/\d+")
 
 
-def _parse_codex_reset_minutes(text: str) -> int | None:
-    """Parse a Codex limit message and return minutes until reset (+ 5 min buffer).
+def _parse_codex_reset(text: str, *, now: datetime | None = None) -> tuple[datetime, int] | None:
+    """The reset a Codex limit message states, and the minutes to wait for it.
 
-    Expected format: ``"try again at 3:47 PM"``.
-    No timezone is provided so local time is assumed.
-    Returns ``None`` if the pattern is not found.
+    Expected format: ``"try again at 3:47 PM"``.  No zone is given, so the
+    clock is read as local time, and the day is inferred: today, or tomorrow
+    if that time is already past.  Returns ``(resets_at, wait_minutes)`` --
+    the instant in UTC with no buffer, and the wait with
+    ``_RESET_BUFFER_MINUTES`` added -- or ``None`` if the pattern is absent.
+
+    *now* is for tests and must be timezone-aware; it defaults to the clock.
     """
     match = _CODEX_LIMIT_RE.search(text)
     if not match:
@@ -83,28 +91,51 @@ def _parse_codex_reset_minutes(text: str) -> int | None:
         hour = 0
     elif ampm == "pm" and hour != 12:
         hour += 12
+    if hour > 23 or minute > 59:
+        return None
 
-    now = datetime.now()  # local time (Codex doesn't include timezone)
-    reset_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    now_local = (now or datetime.now(timezone.utc)).astimezone()  # aware, local zone
+    reset_time = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
-    if reset_time <= now:
+    if reset_time <= now_local:
         reset_time += timedelta(days=1)
 
-    delta = reset_time - now
-    wait_minutes = int(delta.total_seconds() / 60) + 5  # 5-minute buffer
-    return max(1, wait_minutes)
+    resets_at = reset_time.astimezone(timezone.utc)
+    wait_minutes = int((resets_at - now_local.astimezone(timezone.utc)).total_seconds() / 60) + _RESET_BUFFER_MINUTES
+    return resets_at, max(1, wait_minutes)
+
+
+def _parse_codex_reset_minutes(text: str) -> int | None:
+    """Minutes to wait for the reset *text* states, buffer included, or ``None``."""
+    parsed = _parse_codex_reset(text)
+    return parsed[1] if parsed else None
+
+
+def read_codex_usage_limit(text: str, *, now: datetime | None = None) -> _Reading | None:
+    """Read a Codex usage-limit message, or ``None`` if *text* is not one.
+
+    ``kind`` is always ``"unknown"``: Codex's wording does not say which quota
+    ran out, and a guess would be worse than saying so -- classifying its
+    messages is separate work.  The timing is reported honestly too:
+    ``"parsed"`` when the clock was read, ``"estimated"`` for the flat default.
+    """
+    if "usage limit" not in text.lower():
+        return None
+    parsed = _parse_codex_reset(text, now=now)
+    if parsed is None:
+        return _Reading(kind="unknown", wait_minutes=_DEFAULT_WAIT_MINUTES, resets_at=None, timing_source="estimated")
+    resets_at, wait_minutes = parsed
+    return _Reading(kind="unknown", wait_minutes=wait_minutes, resets_at=resets_at, timing_source="parsed")
 
 
 def detect_codex_usage_limit(text: str) -> int | None:
     """Check whether *text* indicates a Codex usage limit.
 
     Returns the number of minutes to wait before retrying, or ``None`` if no
-    limit was detected.
+    limit was detected.  The integer face of ``read_codex_usage_limit``.
     """
-    lower = text.lower()
-    if "usage limit" not in lower:
-        return None
-    return _parse_codex_reset_minutes(text) or _DEFAULT_WAIT_MINUTES
+    reading = read_codex_usage_limit(text)
+    return reading.wait_minutes if reading else None
 
 
 # -- Model backfill from codex's rollout log ----------------------------------
@@ -447,6 +478,11 @@ class CodexSession(ProviderSession):
     def detect_usage_limit(self, turn: Turn) -> int | None:
         """Detect Codex usage-limit messages in the turn's result text."""
         return detect_codex_usage_limit(turn.result)
+
+    def get_usage_limit(self, turn: Turn) -> UsageLimit | None:
+        """The typed reading of a usage-limited turn; see ``read_codex_usage_limit``."""
+        reading = read_codex_usage_limit(turn.result)
+        return reading.as_limit(provider="codex", raw=turn.result) if reading else None
 
     # ------------------------------------------------------------------
     # Per-event processing

@@ -31,12 +31,13 @@ import select
 import signal
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from caw.display import Display, get_global_display
 from caw.logger import log_metadata, log_turn_end
-from caw.models import ContentBlock, MCPServer, ToolUse, Trajectory, Turn, UsageStats
+from caw.models import ContentBlock, MCPServer, ToolUse, Trajectory, Turn, UsageLimit, UsageStats
 from caw.pricing import compute_cost
 from caw.providers.claude_code import (
     ClaudeCodeProvider,
@@ -44,6 +45,7 @@ from caw.providers.claude_code import (
     _register_process,
     _unregister_process,
     detect_usage_limit,
+    read_usage_limit,
 )
 
 # Stop reasons that mean "more is coming this turn" — anything else (end_turn,
@@ -180,12 +182,27 @@ class ClaudePSession(ClaudeCodeSession):
     # not in an assistant message, so fall back to the captured transcript.
     # ------------------------------------------------------------------
 
-    def detect_usage_limit(self, turn: Turn) -> int | None:
-        hit = detect_usage_limit(turn.result)
-        if hit is not None:
-            return hit
+    def _limit_texts(self, turn: Turn) -> Iterator[str]:
+        """Where the TUI may have put a limit: the turn's own text, else the rendered terminal.
+
+        Lazy, so the terminal is only cleaned when the turn's text said nothing.
+        """
+        yield turn.result
         if self._last_raw_output:
-            return detect_usage_limit(_clean_terminal(self._last_raw_output))
+            yield _clean_terminal(self._last_raw_output)
+
+    def detect_usage_limit(self, turn: Turn) -> int | None:
+        for text in self._limit_texts(turn):
+            hit = detect_usage_limit(text)
+            if hit is not None:
+                return hit
+        return None
+
+    def get_usage_limit(self, turn: Turn) -> UsageLimit | None:
+        for text in self._limit_texts(turn):
+            reading = read_usage_limit(text)
+            if reading is not None:
+                return reading.as_limit(provider=self._AGENT_NAME, raw=text)
         return None
 
     # ------------------------------------------------------------------

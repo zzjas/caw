@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import json
 import logging
@@ -63,14 +64,37 @@ _PROVIDER_REGISTRY: dict[str, type[Provider]] = {}
 
 _AUTO_WAIT_RESUME_MESSAGE = "Usage limit reached earlier, now you may continue the work."
 
-#: How often an auto-wait wakes up to report progress. The wait itself can be
-#: hours, and a single ``time.sleep`` of that length is indistinguishable from a
-#: hung process to anything watching from outside — which is the one reading an
-#: embedder most needs while it holds a worker slot open.
-_AUTO_WAIT_TICK_SEC = 60.0
+#: How an auto-wait is sliced. It wakes up between sleeps to report progress,
+#: because a single ``time.sleep`` of hours is indistinguishable from a hung
+#: process to anything watching from outside — which is the one reading an
+#: embedder most needs while it holds a worker slot open. The slice scales with
+#: the wait: about ``_AUTO_WAIT_TICKS_PER_WAIT`` reports per wait, never more
+#: often than every minute nor less often than every quarter hour. A minute is
+#: right for a wait of hours; for a weekly limit days out it would be thousands
+#: of wake-ups saying nothing new, and the purpose — a silent slot reads as a
+#: hang — is served as well by one every fifteen minutes.
+_AUTO_WAIT_MIN_TICK_SEC = 60.0
+_AUTO_WAIT_MAX_TICK_SEC = 900.0
+_AUTO_WAIT_TICKS_PER_WAIT = 200
 
 # Must match caw.mcp._TRAJ_MARKER_PREFIX / _SUFFIX
 _TRAJ_MARKER_RE = re.compile(r"\n<!-- caw_traj:([\w-]+) -->$")
+
+
+def _auto_wait_tick(wait_seconds: float) -> float:
+    """How long one slice of an auto-wait of *wait_seconds* sleeps. See the constants above."""
+    return min(max(_AUTO_WAIT_MIN_TICK_SEC, wait_seconds / _AUTO_WAIT_TICKS_PER_WAIT), _AUTO_WAIT_MAX_TICK_SEC)
+
+
+def _describe_limit(limit: UsageLimit) -> str:
+    """``"weekly limit"``, ``"session limit"`` or ``"usage limit"``, flagged when its timing is a guess.
+
+    For the log line a human tailing a container actually reads: the kind is
+    what decides whether a wait is worth sitting through, and a guessed timing
+    is the one thing that line must not present as fact.
+    """
+    name = "usage limit" if limit.kind == "unknown" else f"{limit.kind} limit"
+    return f"{name}, timing estimated" if limit.timing_source == "estimated" else name
 
 
 class UsageWaitTooLong(RuntimeError):
@@ -79,7 +103,9 @@ class UsageWaitTooLong(RuntimeError):
     Raised instead of sleeping, so an embedder that would rather recover its own
     way — re-queue the work, move it to another account — gets the decision back
     rather than having a container parked for it. Carries the limit so the
-    handler has the retry time without re-reading any prose.
+    handler has the retry time, and the ``kind``, without re-reading any prose:
+    a weekly limit days out is the case a cap exists for, and the one a handler
+    most wants to branch on.
 
     Only reachable with ``max_usage_wait`` set; unset, nothing raises and a wait
     is a wait however long the provider asks for.
@@ -87,7 +113,7 @@ class UsageWaitTooLong(RuntimeError):
 
     def __init__(self, limit: UsageLimit, cap_seconds: int) -> None:
         super().__init__(
-            f"usage limit asks for {limit.wait_seconds}s (until {limit.retry_at}), "
+            f"{_describe_limit(limit)} asks for {limit.wait_seconds}s (until {limit.retry_at}), "
             f"over the {cap_seconds}s auto-wait cap"
         )
         self.limit = limit
@@ -346,7 +372,9 @@ class Session:
         # again on each tick of it with the seconds left. An embedder running
         # many sessions against one account needs the first call to stop sending
         # more work there, which it cannot learn from a return value that only
-        # arrives hours later.
+        # arrives hours later. The limit it receives carries ``kind``,
+        # ``timing_source`` and ``resets_at``, so it can tell a session limit
+        # worth sleeping through from a weekly one worth re-queueing.
         self._on_usage_limit = on_usage_limit
         self._max_usage_wait = max_usage_wait
         self._metadata: dict[str, Any] = dict(metadata) if metadata else {}
@@ -438,24 +466,28 @@ class Session:
         if self._store is not None:
             self._store.append_turn(turn, self.trajectory, raw_output=self._session.last_raw_output)
 
-    def _build_usage_limit(self, turn: Turn, wait_minutes: int) -> UsageLimit:
-        """Resolve the wait against the clock, once, here.
+    def _build_usage_limit(self, turn: Turn, limit: UsageLimit) -> UsageLimit:
+        """Resolve the provider's reading against the clock, once, here.
 
         Done at detection rather than at read time: a caller that stores this and
         compares it later needs an instant, and re-deriving one from a duration
         is wrong by however long the store sat unread.
 
-        The minutes arrive already carrying ``detect_usage_limit``'s buffer and
-        default, which is why the field is ``retry_at`` and not the provider's
-        reset — see ``UsageLimit``.
+        The provider states what it read — the wait (its buffer and default
+        already folded in), the kind, whether the timing was parsed or guessed,
+        and its own reset instant. This adds what only the wrapper knows: when
+        that wait was resolved (``retry_at``), and, for a provider that left
+        them blank, who reported it and from what text. ``retry_at`` is the
+        wait resolved against now, not the provider's reset plus a buffer; the
+        two differ only by however long detection took, and ``resets_at`` is
+        there for a caller that wants the provider's own claim.
         """
-        seconds = max(0, int(wait_minutes * 60))
-        retry_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
-        return UsageLimit(
-            wait_seconds=seconds,
+        retry_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=limit.wait_seconds)
+        return dataclasses.replace(
+            limit,
             retry_at=retry_at.isoformat(timespec="seconds"),
-            provider=getattr(self._session, "_AGENT_NAME", "") or "",
-            raw=(turn.result or turn.failure_reason or "")[:2000],
+            provider=limit.provider or getattr(self._session, "_AGENT_NAME", "") or "",
+            raw=limit.raw or (turn.result or turn.failure_reason or "")[:2000],
         )
 
     def _notify_usage_limit(self, limit: UsageLimit, remaining: int) -> None:
@@ -483,20 +515,25 @@ class Session:
         distinguishes them is somebody saying so periodically.
         """
         seconds = limit.wait_seconds
+        what = _describe_limit(limit)
         if self._max_usage_wait is not None and seconds > self._max_usage_wait:
             logger.warning(
-                "Usage limit asks for %ss, longer than the %ss cap; not waiting.",
+                "Usage limit reached (%s); it asks for %ss, longer than the %ss cap. Not waiting.",
+                what,
                 seconds,
                 self._max_usage_wait,
             )
             self._notify_usage_limit(limit, 0)
             raise UsageWaitTooLong(limit, self._max_usage_wait)
         logger.warning(
-            "Usage limit reached. Auto-waiting %s min (until %s) before resuming.",
+            "Usage limit reached (%s). Auto-waiting %s min (until %s) before resuming.",
+            what,
             round(seconds / 60),
             limit.retry_at,
         )
         display = get_global_display()
+        until_what = "limit" if limit.kind == "unknown" else f"{limit.kind} limit"
+        tick = _auto_wait_tick(seconds)
         # Counted down by what was slept rather than read off the clock, so the
         # number of slices is a function of the wait alone. The provider's
         # estimate already carries a safety buffer, which is more slack than any
@@ -506,8 +543,8 @@ class Session:
         self._notify_usage_limit(limit, int(remaining))
         while remaining > 0:
             if display:
-                display.on_metadata(auto_wait=f"sleeping {round(remaining / 60)}min until limit resets")
-            nap = min(_AUTO_WAIT_TICK_SEC, remaining)
+                display.on_metadata(auto_wait=f"sleeping {round(remaining / 60)}min until {until_what} resets")
+            nap = min(tick, remaining)
             time.sleep(nap)
             remaining -= nap
             if remaining > 0:
@@ -518,14 +555,14 @@ class Session:
         current_message = message
         while True:
             turn = self._raw_turn(current_message)
-            wait = self._session.detect_usage_limit(turn)
-            if wait is not None:
+            limit = self._session.get_usage_limit(turn)
+            if limit is not None:
                 # Recorded on the turn whether or not we wait on it: that the
                 # quota ran out is a fact about the run, and an embedder that
                 # turned auto-wait off still wants it without re-reading prose.
-                turn.usage_limit = self._build_usage_limit(turn, wait)
+                turn.usage_limit = self._build_usage_limit(turn, limit)
             self._persist_turn(turn)
-            if wait is not None and self._auto_wait:
+            if limit is not None and self._auto_wait:
                 self._wait_for_limit(turn.usage_limit)
                 current_message = _AUTO_WAIT_RESUME_MESSAGE
                 continue
@@ -550,9 +587,9 @@ class Session:
                 continue
 
             # A usage-limited first turn → prefer switching providers over waiting.
-            wait = self._session.detect_usage_limit(turn)
-            if wait is not None:
-                turn.usage_limit = self._build_usage_limit(turn, wait)
+            limit = self._session.get_usage_limit(turn)
+            if limit is not None:
+                turn.usage_limit = self._build_usage_limit(turn, limit)
                 nxt = self._fallback_build() if self._fallback_build else None
                 if nxt is not None:
                     self._swap_session(nxt)
@@ -576,7 +613,7 @@ class Session:
         self._session.end()
         traj = self.trajectory
         traj.completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        if traj.turns and self._session.detect_usage_limit(traj.turns[-1]) is not None:
+        if traj.turns and self._session.get_usage_limit(traj.turns[-1]) is not None:
             traj.usage_limited = True
         if self._store is not None:
             self._store.finalize(traj)

@@ -17,6 +17,7 @@ def _make_session(side_effect):
     mock_ps = MagicMock()
     mock_ps.send.side_effect = side_effect
     mock_ps.detect_usage_limit.return_value = None
+    mock_ps.get_usage_limit.return_value = None
     mock_ps.last_raw_output = ""
     mock_ps.trajectory = MagicMock()
     return Session(mock_ps, auto_wait=False)

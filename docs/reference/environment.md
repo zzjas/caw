@@ -10,6 +10,7 @@ the `Agent` constructor or a method call.
 | `CAW_MODEL` | Default model name | `opus` · `gpt-5.5` |
 | `CAW_EFFORT` | Default reasoning effort | `high` · `medium` · `low` |
 | `CAW_AUTOWAIT` | Auto-wait on usage limits (on by default) | `0` / `false` to disable |
+| `CAW_MAX_USAGE_WAIT` | Cap on one [auto-wait](../guides/sessions.md#auto-wait-on-usage-limits), in seconds; a longer wait raises `UsageWaitTooLong` instead of sleeping (unset = no cap) | `21600` |
 | `CAW_LOG` | Console [display mode](../guides/display-and-logging.md) | `full` · `short` · `result` · `off` |
 | `CAW_HOME` | Base dir for caw state — config & caches (default `~/.caw/`) | `/path/to/caw` |
 | `CAW_AUTH_DIR` | Relocate the [auth staging dir](../guides/docker-credentials.md) (default `~/.caw/auth/`) | `/path/to/auth` |

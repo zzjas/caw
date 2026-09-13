@@ -14,7 +14,8 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 from caw.display import Display, get_global_display
@@ -31,14 +32,17 @@ from caw.logger import (
 from caw.models import (
     ContentBlock,
     InteractiveResult,
+    LimitKind,
     MCPServer,
     ModelTier,
     TextBlock,
     ThinkingBlock,
+    TimingSource,
     ToolGroup,
     ToolUse,
     Trajectory,
     Turn,
+    UsageLimit,
     UsageStats,
 )
 from caw.provider import Provider, ProviderSession
@@ -456,70 +460,246 @@ class _StdoutPump:
 
 
 # -- Usage-limit detection ----------------------------------------------------
+#
+# Claude Code reports a spent quota as one line of assistant text, in two
+# shapes, both observed live on one account within two days:
+#
+#     You've hit your session limit · resets 4:50pm (UTC)
+#     You've hit your weekly limit  · resets Sep 17, 11am (UTC)
+#
+# The first is the rolling few-hour window and clears within hours.  The second
+# is the subscription's week and may be days out.  Until the date in it was
+# parsed, the weekly message fell through to the flat default below, so a
+# four-day weekly limit was reported as a one-hour wait -- wrong by roughly a
+# hundredfold, and in the dangerous direction: auto-wait slept an hour, resumed,
+# hit the same wall, and repeated indefinitely, holding its worker slot the
+# whole time, while every field it reported looked well-formed.  Hence a typed
+# reading that says which limit it was and whether the timing is real.
 
 _LIMIT_RESET_RE = re.compile(
-    r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)",
+    r"resets\s+"
+    r"(?:(?P<mon>[A-Za-z]{3,9})\s+(?P<day>\d{1,2}),?\s+)?"  # "Sep 17, " -- weekly only
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\s*"
+    r"\((?P<tz>[^)]+)\)",
     re.IGNORECASE,
 )
 _USAGE_EXHAUSTED_RE = re.compile(r"\bout of (?:extra\s+)?usage\b", re.IGNORECASE)
+_WEEKLY_RE = re.compile(r"\bweekly limit\b", re.IGNORECASE)
+_SESSION_RE = re.compile(r"\bsession limit\b", re.IGNORECASE)
 
+_MONTHS = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+
+#: The wait reported for a limit whose reset could not be read.  One flat
+#: number for every kind, on purpose: it is a fair guess for a session limit
+#: and a poor one for a weekly limit, but a fabricated multi-day wait would be
+#: a worse failure than a short one the caller can see is a guess.
+#: ``timing_source="estimated"`` carries that warning, and the embedder, not
+#: the parser, has the context to decide what an unreadable weekly limit is
+#: worth.
 _DEFAULT_WAIT_MINUTES = 60
 
+#: Added to every parsed wait so a retry never lands seconds before the reset.
+_RESET_BUFFER_MINUTES = 5
 
-def _parse_reset_minutes(text: str) -> int | None:
-    """Parse a Claude Code limit message and return minutes until reset (+ 5 min buffer).
 
-    Expected format: ``"resets 3am (UTC)"`` or ``"resets 3:30pm (US/Eastern)"``.
-    Returns ``None`` if the pattern is not found.
+@dataclass(frozen=True)
+class _Reading:
+    """One usage-limit message, read.  Produced by ``read_usage_limit``.
+
+    ``resets_at`` is the provider's own instant, in UTC, with no buffer;
+    ``wait_minutes`` is measured from the same instant and carries the buffer,
+    so the two describe one timing basis.  Both are absent-and-default when
+    ``timing_source`` is ``"estimated"``; ``kind`` is independent of either.
+    """
+
+    kind: LimitKind
+    wait_minutes: int
+    resets_at: datetime | None
+    timing_source: TimingSource
+
+    def as_limit(self, *, provider: str, raw: str) -> UsageLimit:
+        """This reading as the provider-neutral record the wrapper carries.
+
+        ``retry_at`` is left empty: resolving the wait against the clock is the
+        wrapper's job, done once at detection.
+        """
+        return UsageLimit(
+            wait_seconds=max(0, self.wait_minutes * 60),
+            provider=provider,
+            raw=raw[:2000],
+            kind=self.kind,
+            timing_source=self.timing_source,
+            resets_at=self.resets_at.isoformat(timespec="seconds") if self.resets_at else "",
+        )
+
+
+def _resolve_zone(label: str) -> tzinfo | None:
+    """The zone a limit message names, or ``None`` for one this machine cannot resolve."""
+    if label.upper() == "UTC":
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        return ZoneInfo(label)
+    except (ImportError, ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _month_number(name: str) -> int | None:
+    """``"Sep"``, ``"Sept"`` or ``"September"`` -> 9; ``None`` for anything that is not a month."""
+    low = name.lower()
+    if len(low) < 3:
+        return None
+    for number, full in enumerate(_MONTHS, start=1):
+        if full.startswith(low):
+            return number
+    return None
+
+
+def _parse_reset(text: str, *, now: datetime | None = None) -> tuple[datetime, int] | None:
+    """The reset instant a limit message states, and the minutes to wait for it.
+
+    Returns ``(resets_at, wait_minutes)`` -- the instant in UTC with no buffer,
+    and the wait from *now* with ``_RESET_BUFFER_MINUTES`` added, floored at one
+    -- or ``None`` when the message states no reset this can read: no
+    ``resets`` clause, a zone this machine has no data for, a month name that
+    is not one, a day the month does not have.  None of those is fatal to
+    detection; the caller falls back to the flat default and says so.
+
+    Two shapes, resolved by opposite rules:
+
+    * ``resets 4:50pm (UTC)`` -- a bare clock time, so the day is *inferred*:
+      today in the stated zone, or tomorrow if that time is already past.
+    * ``resets Sep 17, 11am (UTC)`` -- a date, so the day is stated and is
+      never rolled forward.  Only the year is missing, and it is chosen rather
+      than defaulted: the one that puts the reset in the future and nearest to
+      now.  That is the only rule that survives a December-to-January
+      rollover, which a naive ``now.year`` gets wrong by a full year.
+
+    Differences are taken in UTC.  Two aware datetimes sharing a zone subtract
+    by wall clock, which across a DST change is off by an hour; the wait must
+    be real elapsed time.
+
+    *now* is for tests and must be timezone-aware; it defaults to the clock.
     """
     match = _LIMIT_RESET_RE.search(text)
     if not match:
         return None
+    zone = _resolve_zone(match.group("tz").strip())
+    if zone is None:
+        return None
 
-    hour = int(match.group(1))
-    minute = int(match.group(2) or 0)
-    ampm = match.group(3).lower()
-    tz_label = match.group(4).strip()
-
-    # Convert 12-hour to 24-hour
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute") or 0)
+    ampm = match.group("ampm").lower()
     if ampm == "am" and hour == 12:
         hour = 0
     elif ampm == "pm" and hour != 12:
         hour += 12
+    if hour > 23 or minute > 59:  # "13pm", "3:75am"
+        return None
 
-    if tz_label.upper() == "UTC":
-        tz = timezone.utc
-    else:
-        try:
-            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_local = now_utc.astimezone(zone)
 
-            tz = ZoneInfo(tz_label)
-        except (ImportError, ZoneInfoNotFoundError):
-            return None
+    try:
+        if match.group("mon") is None:
+            reset = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if reset.astimezone(timezone.utc) <= now_utc:
+                reset += timedelta(days=1)
+        else:
+            month = _month_number(match.group("mon"))
+            if month is None:
+                return None
+            day = int(match.group("day"))
 
-    now = datetime.now(tz)
-    reset_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            def at(year: int) -> datetime:
+                return now_local.replace(
+                    year=year, month=month, day=day, hour=hour, minute=minute, second=0, microsecond=0
+                )
 
-    if reset_time <= now:
-        reset_time += timedelta(days=1)
+            reset = at(now_local.year)
+            # A day of slack, not zero: the message may be read shortly after
+            # the reset it names, and that is this year's, not next year's.
+            if reset.astimezone(timezone.utc) < now_utc - timedelta(days=1):
+                reset = at(now_local.year + 1)
+    except ValueError:  # a day the month does not have
+        return None
 
-    delta = reset_time - now
-    wait_minutes = int(delta.total_seconds() / 60) + 5  # 5-minute buffer
-    return max(1, wait_minutes)
+    resets_at = reset.astimezone(timezone.utc)
+    wait_minutes = int((resets_at - now_utc).total_seconds() / 60) + _RESET_BUFFER_MINUTES
+    return resets_at, max(1, wait_minutes)
+
+
+def _parse_reset_minutes(text: str) -> int | None:
+    """Minutes to wait for the reset *text* states, buffer included, or ``None``.
+
+    The integer half of ``_parse_reset``, for callers that want only the wait.
+    """
+    parsed = _parse_reset(text)
+    return parsed[1] if parsed else None
+
+
+def _classify(text: str) -> LimitKind:
+    """Which quota the message names -- from the phrase alone, see ``LimitKind``."""
+    if _WEEKLY_RE.search(text):
+        return "weekly"
+    if _SESSION_RE.search(text):
+        return "session"
+    return "unknown"
+
+
+def read_usage_limit(text: str, *, now: datetime | None = None) -> _Reading | None:
+    """Read a Claude Code usage-limit message, or ``None`` if *text* is not one.
+
+    What counts as a limit is exactly what ``detect_usage_limit`` has always
+    required: a limit phrase plus a ``resets`` clause.  Classification and
+    timing are layered on top of that trigger rather than widening it, because
+    a wider trigger risks reading ordinary assistant prose about limits as a
+    provider failure.
+
+    The kind and the timing are independent.  An unreadable reset still
+    carries the kind read off the phrase, with the flat default and
+    ``timing_source="estimated"`` so the caller can see the number is a guess.
+    """
+    lower = text.lower()
+    has_limit_phrase = "limit" in lower or _USAGE_EXHAUSTED_RE.search(text) is not None
+    if "resets" not in lower or not has_limit_phrase:
+        return None
+    kind = _classify(text)
+    parsed = _parse_reset(text, now=now)
+    if parsed is None:
+        return _Reading(kind=kind, wait_minutes=_DEFAULT_WAIT_MINUTES, resets_at=None, timing_source="estimated")
+    resets_at, wait_minutes = parsed
+    return _Reading(kind=kind, wait_minutes=wait_minutes, resets_at=resets_at, timing_source="parsed")
 
 
 def detect_usage_limit(text: str) -> int | None:
     """Check whether *text* indicates a Claude usage limit.
 
     Returns the number of minutes to wait before retrying, or ``None`` if no
-    limit was detected.  When the reset time cannot be parsed from the message,
-    the caller-supplied default is used (see ``_DEFAULT_WAIT_MINUTES``).
+    limit was detected.  When the reset time cannot be read from the message,
+    ``_DEFAULT_WAIT_MINUTES`` is used.
+
+    The integer face of ``read_usage_limit``, kept so every existing caller
+    and any provider subclass that overrides only the integer hook is
+    untouched; the typed reading is what the wrapper acts on.
     """
-    lower = text.lower()
-    has_limit_phrase = "limit" in lower or _USAGE_EXHAUSTED_RE.search(text) is not None
-    if "resets" not in lower or not has_limit_phrase:
-        return None
-    return _parse_reset_minutes(text) or _DEFAULT_WAIT_MINUTES
+    reading = read_usage_limit(text)
+    return reading.wait_minutes if reading else None
 
 
 class ClaudeCodeSession(ProviderSession):
@@ -971,6 +1151,11 @@ class ClaudeCodeSession(ProviderSession):
     def detect_usage_limit(self, turn: Turn) -> int | None:
         """Detect Claude Code usage-limit messages in the turn's result text."""
         return detect_usage_limit(turn.result)
+
+    def get_usage_limit(self, turn: Turn) -> UsageLimit | None:
+        """The typed reading of a usage-limited turn; see ``read_usage_limit``."""
+        reading = read_usage_limit(turn.result)
+        return reading.as_limit(provider=self._AGENT_NAME, raw=turn.result) if reading else None
 
     def set_step_callback(self, callback):
         self._step_callback = callback
