@@ -95,6 +95,8 @@ class JsonlWriter:
                 }
                 if block.subagent_trajectory:
                     result_entry["subagent_trajectory"] = block.subagent_trajectory.to_dict()
+                if block.details is not None:
+                    result_entry["details"] = block.details
                 self.append(result_entry)
 
         # Turn-end stats

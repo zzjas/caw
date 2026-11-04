@@ -310,7 +310,7 @@ class ClaudePSession(ClaudeCodeSession):
                     if display:
                         display.on_metadata(model=self._model)
                     log_metadata(self._logger, model=self._model)
-                self._emit_blocks(self._parse_assistant_blocks(event), blocks, tool_blocks, display)
+                self._handle_assistant_event(event, blocks, tool_blocks, display)
                 # The session JSONL writes one row per content block and restates
                 # that message's usage on every one of them, so counting rows
                 # inflates a turn by however many blocks the model emitted.  The

@@ -112,6 +112,11 @@ class ToolUse:
     output: str = ""
     is_error: bool = False
     subagent_trajectory: Trajectory | None = None
+    #: The provider's structured result, when it reports one beside the text in
+    #: ``output`` — today the result list of a web search or the fetch status of
+    #: a web fetch. ``output`` stays the readable form; this is the lossless one
+    #: an audit can query. ``None`` for every tool that reports nothing extra.
+    details: dict[str, Any] | None = None
 
 
 ContentBlock = Union[TextBlock, ThinkingBlock, ToolUse]
@@ -536,6 +541,10 @@ def _block_to_dict(block: ContentBlock) -> dict[str, Any]:
             d["is_error"] = True
         if block.subagent_trajectory:
             d["subagent_trajectory"] = block.subagent_trajectory.to_dict()
+        # Omitted when absent, like is_error — a tool with no structured result
+        # serialises byte-for-byte as it did before this field existed.
+        if block.details is not None:
+            d["details"] = block.details
         return d
 
 
@@ -556,4 +565,5 @@ def _block_from_dict(d: dict[str, Any]) -> ContentBlock:
             output=d.get("output", ""),
             is_error=d.get("is_error", False),
             subagent_trajectory=sub_traj,
+            details=d.get("details"),
         )

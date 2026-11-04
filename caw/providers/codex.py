@@ -67,6 +67,104 @@ _RESET_BUFFER_MINUTES = 5
 _TRANSIENT_STREAM_ERROR_RE = re.compile(r"^Reconnecting\.{3}\s+\d+/\d+")
 
 
+# -- Web search items ---------------------------------------------------------
+
+#: The ``item.type`` values this adapter maps to trajectory blocks. Anything
+#: else codex emits is logged once per session rather than dropped silently.
+_KNOWN_ITEM_TYPES = frozenset(
+    {"command_execution", "mcp_tool_call", "file_change", "reasoning", "agent_message", "web_search"}
+)
+
+#: Longest snippet kept per result line in a web search's text output. The
+#: structured results (``ToolUse.details``) keep the full snippet.
+_WEB_SNIPPET_CHARS = 200
+
+#: What a web search reads as when codex started it and never completed it.
+#: codex emits no completion when the search request fails, so an open search
+#: at turn end is a failed one as far as the stream can tell.
+WEB_SEARCH_INCOMPLETE = "web search did not complete: codex emitted no item.completed for it"
+
+
+def _one_line(value: Any, limit: int | None = None) -> str:
+    text = " ".join(str(value).split())
+    if limit is not None and len(text) > limit:
+        text = text[: limit - 3] + "..."
+    return text
+
+
+def _web_search_arguments(item: dict[str, Any]) -> dict[str, Any]:
+    """A web_search item's call, as tool arguments: the display query plus the action.
+
+    ``action`` is kept whole (``search`` / ``open_page`` / ``find_in_page`` /
+    ``other``) because it is the only record of what was searched or opened;
+    the top-level ``query`` is codex's display string for it.
+    """
+    action = item.get("action")
+    return {"query": item.get("query") or "", "action": action if isinstance(action, dict) else {}}
+
+
+def _web_search_output(results: Any) -> str:
+    """One line per result: ``ref_id | title | url | snippet``."""
+    if results is None:
+        return "(codex reported no structured results for this web search)"
+    if not isinstance(results, list):
+        return _one_line(json.dumps(results), _WEB_SNIPPET_CHARS)
+    if not results:
+        return "(no results)"
+    lines: list[str] = []
+    for result in results:
+        if not isinstance(result, dict):
+            lines.append(_one_line(json.dumps(result), _WEB_SNIPPET_CHARS))
+            continue
+        lines.append(
+            " | ".join(
+                [
+                    _one_line(result.get("ref_id", "")),
+                    _one_line(result.get("title", "")),
+                    _one_line(result.get("url", "")),
+                    _one_line(result.get("snippet", ""), _WEB_SNIPPET_CHARS),
+                ]
+            )
+        )
+    return "\n".join(lines)
+
+
+def _command_failed(item: dict[str, Any]) -> bool:
+    """A command failed if codex says so or it exited non-zero.
+
+    ``exit_code`` is ``None`` for a command codex closed at turn end without
+    an exit (it reports those as ``completed``), which is not a failure.
+    """
+    if item.get("status") in ("failed", "declined"):
+        return True
+    exit_code = item.get("exit_code")
+    return exit_code is not None and exit_code != 0
+
+
+def _file_change_arguments(item: dict[str, Any]) -> dict[str, Any]:
+    """``{"changes": [{"path", "kind"}, ...]}`` — what codex reports about a patch."""
+    changes = item.get("changes")
+    if not isinstance(changes, list):
+        return {"changes": []}
+    return {
+        "changes": [
+            {"path": c.get("path", ""), "kind": c.get("kind", "")}
+            if isinstance(c, dict)
+            else {"path": str(c), "kind": ""}
+            for c in changes
+        ]
+    }
+
+
+def _file_change_output(item: dict[str, Any]) -> str:
+    """One ``<kind> <path>`` line per changed file, plus the status if not completed."""
+    lines = [f"{c['kind'] or '?'} {c['path']}" for c in _file_change_arguments(item)["changes"]]
+    status = item.get("status")
+    if status and status != "completed":
+        lines.append(f"(patch {status})")
+    return "\n".join(lines) if lines else "(no files reported)"
+
+
 def _parse_codex_reset(text: str, *, now: datetime | None = None) -> tuple[datetime, int] | None:
     """The reset a Codex limit message states, and the minutes to wait for it.
 
@@ -291,6 +389,12 @@ class CodexSession(ProviderSession):
         self._last_raw_output: str = ""
         self._step_callback = None
         self._logger: AgentLogger | None = None
+        # Web searches seen on item.started and not yet completed, by item id.
+        # Their call is announced on completion, when the arguments are known;
+        # whatever is still here at turn end is closed out as incomplete.
+        self._open_web_searches: dict[str, ToolUse] = {}
+        # Item types already reported as unhandled, so each is logged once.
+        self._unhandled_item_types: set[str] = set()
 
     def set_step_callback(self, callback):
         self._step_callback = callback
@@ -386,6 +490,7 @@ class CodexSession(ProviderSession):
         tool_blocks: dict[str, ToolUse] = {}
         usage = UsageStats()
         raw_lines: list[str] = []
+        self._open_web_searches = {}
 
         try:
             proc = subprocess.Popen(
@@ -460,6 +565,7 @@ class CodexSession(ProviderSession):
             _unregister_process(proc)
 
         self._has_sent = True
+        self._close_open_web_searches(display)
 
         turn = Turn(input=message, output=blocks, usage=usage, duration_ms=0)
 
@@ -534,16 +640,24 @@ class CodexSession(ProviderSession):
                 log_tool_call(self._logger, block)
 
             elif item_type == "file_change":
-                block = ToolUse(
-                    id=tool_id,
-                    name="file_change",
-                    arguments={"file": item.get("file", ""), "action": item.get("action", "")},
-                )
+                block = ToolUse(id=tool_id, name="file_change", arguments=_file_change_arguments(item))
                 blocks.append(block)
                 tool_blocks[tool_id] = block
                 if display:
                     display.on_tool_call(block)
                 log_tool_call(self._logger, block)
+
+            elif item_type == "web_search":
+                # The started event carries no query (``""``, action
+                # ``other``), so the block takes its place in the turn now and
+                # its call is announced on completion, when there is one to show.
+                block = ToolUse(id=tool_id, name="web_search", arguments=_web_search_arguments(item))
+                blocks.append(block)
+                tool_blocks[tool_id] = block
+                self._open_web_searches[tool_id] = block
+
+            elif item_type not in _KNOWN_ITEM_TYPES:
+                self._note_unhandled_item(item_type, event_type)
 
         elif event_type in ("item.completed", "item.updated"):
             item = event.get("item", {})
@@ -552,13 +666,30 @@ class CodexSession(ProviderSession):
 
             if item_type == "command_execution":
                 tool_id = item.get("id", "")
-                if tool_id in tool_blocks:
-                    tool_blocks[tool_id].output = item.get("output", "")
-                    tool_blocks[tool_id].is_error = item.get("exit_code", 0) != 0
+                block = tool_blocks.get(tool_id)
+                if block is None and is_final:
+                    # Codex always starts a command first; a completion with no
+                    # start is still a command that ran, so keep it.
+                    block = ToolUse(
+                        id=tool_id or str(uuid.uuid4()),
+                        name="command_execution",
+                        arguments={"command": item.get("command", "")},
+                    )
+                    blocks.append(block)
+                    tool_blocks[block.id] = block
+                    if display:
+                        display.on_tool_call(block)
+                    log_tool_call(self._logger, block)
+                if block is not None:
+                    output = item.get("aggregated_output")
+                    if output is None:
+                        output = item.get("output", "")
+                    block.output = output
+                    block.is_error = _command_failed(item)
                     if display and is_final:
-                        display.on_tool_result(tool_blocks[tool_id])
+                        display.on_tool_result(block)
                     if is_final:
-                        log_tool_result(self._logger, tool_blocks[tool_id])
+                        log_tool_result(self._logger, block)
 
             elif item_type == "mcp_tool_call":
                 tool_id = item.get("id", "")
@@ -586,13 +717,31 @@ class CodexSession(ProviderSession):
                         log_tool_result(self._logger, tool_blocks[tool_id])
 
             elif item_type == "file_change":
+                # Codex emits a file change ONLY as ``item.completed``, once the
+                # patch has applied or failed — there is no started event, so
+                # the block is created here. The JSON carries paths and kinds,
+                # never the diff body.
                 tool_id = item.get("id", "")
-                if tool_id in tool_blocks:
-                    tool_blocks[tool_id].output = item.get("patch", item.get("content", ""))
+                block = tool_blocks.get(tool_id)
+                if block is None and is_final:
+                    block = ToolUse(
+                        id=tool_id or str(uuid.uuid4()),
+                        name="file_change",
+                        arguments=_file_change_arguments(item),
+                    )
+                    blocks.append(block)
+                    tool_blocks[block.id] = block
+                    if display:
+                        display.on_tool_call(block)
+                    log_tool_call(self._logger, block)
+                if block is not None:
+                    block.arguments = _file_change_arguments(item)
+                    block.output = _file_change_output(item)
+                    block.is_error = item.get("status") == "failed"
                     if display and is_final:
-                        display.on_tool_result(tool_blocks[tool_id])
+                        display.on_tool_result(block)
                     if is_final:
-                        log_tool_result(self._logger, tool_blocks[tool_id])
+                        log_tool_result(self._logger, block)
 
             elif item_type == "reasoning" and is_final:
                 text = item.get("text", "")
@@ -611,6 +760,12 @@ class CodexSession(ProviderSession):
                     if display:
                         display.on_text(block)
                     log_text(self._logger, block)
+
+            elif item_type == "web_search" and is_final:
+                self._complete_web_search(item, blocks, tool_blocks, display)
+
+            elif item_type not in _KNOWN_ITEM_TYPES:
+                self._note_unhandled_item(item_type, event_type)
 
         elif event_type == "turn.completed":
             return self._parse_usage(event)
@@ -642,6 +797,64 @@ class CodexSession(ProviderSession):
                 raise RuntimeError(f"Codex turn failed: {error_msg}")
 
         return None
+
+    def _complete_web_search(
+        self,
+        item: dict[str, Any],
+        blocks: list[ContentBlock],
+        tool_blocks: dict[str, ToolUse],
+        display: Display | None,
+    ) -> None:
+        """Fill in a web search from its completion, creating it if it was never started."""
+        tool_id = item.get("id") or str(uuid.uuid4())
+        block = tool_blocks.get(tool_id)
+        if block is None:
+            block = ToolUse(id=tool_id, name="web_search")
+            blocks.append(block)
+            tool_blocks[tool_id] = block
+        self._open_web_searches.pop(tool_id, None)
+
+        block.arguments = _web_search_arguments(item)
+        results = item.get("results")
+        block.output = _web_search_output(results)
+        # Absent on codex's legacy search path; kept as [] when the server
+        # returned an empty list, since "searched, found nothing" is a fact.
+        block.details = {"results": results} if results is not None else None
+        block.is_error = False
+        self._announce_tool(block, display)
+
+    def _close_open_web_searches(self, display: Display | None) -> None:
+        """Close out searches that started and never completed, as errors.
+
+        ``ToolUse`` has no "incomplete" state and its ``is_error`` already means
+        "this call did not produce a result"; codex emits no completion exactly
+        when the search request fails, so an error is the accurate reading. The
+        block stays in the turn so an audit still sees that a search happened.
+        """
+        for block in self._open_web_searches.values():
+            block.output = WEB_SEARCH_INCOMPLETE
+            block.is_error = True
+            self._announce_tool(block, display)
+        self._open_web_searches = {}
+
+    def _announce_tool(self, block: ToolUse, display: Display | None) -> None:
+        """Call and result, together, for a tool known only once it finished."""
+        if display:
+            display.on_tool_call(block)
+            display.on_tool_result(block)
+        log_tool_call(self._logger, block)
+        log_tool_result(self._logger, block)
+
+    def _note_unhandled_item(self, item_type: Any, event_type: Any) -> None:
+        """Say once per session that codex emitted an item type caw does not map."""
+        key = str(item_type)
+        if key in self._unhandled_item_types:
+            return
+        self._unhandled_item_types.add(key)
+        msg = f"codex emitted an item type caw does not record: {key!r} (on {event_type})"
+        logger.warning(msg)
+        if self._logger:
+            self._logger.warn(msg)
 
     # ------------------------------------------------------------------
     # Usage parsing

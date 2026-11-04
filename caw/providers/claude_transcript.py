@@ -98,6 +98,143 @@ def find_subagent_dir(session_id: str, *, projects_dir: Path | None = None) -> P
     return None
 
 
+# --- web tools and API-side tool blocks -------------------------------------
+#
+# Shared with ``claude_code`` / ``claudep``, which parse the same message
+# shapes out of stream-json and the live session JSONL.
+
+#: Claude Code tools whose structured result is kept on ``ToolUse.details``.
+#: The text result already names the links (WebSearch) or carries the page
+#: summary (WebFetch); the structured one adds what an audit queries — the
+#: result list per search, the HTTP status and final URL of a fetch. Only these
+#: two, because for other tools it restates the output (``Read`` repeats the
+#: whole file) and would double the trajectory for nothing.
+WEB_TOOL_NAMES = frozenset({"WebSearch", "WebFetch"})
+
+#: Content blocks for a tool the API runs itself. Claude Code's own WebSearch
+#: and WebFetch make their API call in a side request, so for those the main
+#: stream carries a plain ``tool_use`` / ``tool_result`` pair; but the CLI passes
+#: these block types through in an assistant message whenever the main request
+#: carries such a tool, and dropping them would hide a search.
+_SERVER_TOOL_USE_TYPES = frozenset({"server_tool_use", "mcp_tool_use"})
+
+#: Longest text kept in ``output`` for a server-side result (a fetched page);
+#: ``details`` keeps all of it.
+_SERVER_RESULT_TEXT_CHARS = 2000
+
+#: Opaque blobs the API returns for the model's own use; they say nothing to a
+#: reader and are most of a search result's size.
+_OPAQUE_KEYS = frozenset({"encrypted_content", "encrypted_index"})
+
+
+def structured_tool_result(event: dict[str, Any]) -> dict[str, Any] | None:
+    """A user row's structured tool result, under either spelling.
+
+    stream-json calls it ``tool_use_result``; the session JSONL ``toolUseResult``.
+    """
+    for key in ("tool_use_result", "toolUseResult"):
+        value = event.get(key)
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def web_tool_details(event: dict[str, Any], tool: ToolUse, results_in_row: int) -> dict[str, Any] | None:
+    """The structured result to keep for *tool*, or ``None``.
+
+    The row carries one structured result, so it can only be attributed when the
+    row carries exactly one ``tool_result`` — which is how the CLI writes them.
+    """
+    if tool.name not in WEB_TOOL_NAMES or results_in_row != 1:
+        return None
+    return structured_tool_result(event)
+
+
+def _strip_opaque(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_opaque(v) for k, v in value.items() if k not in _OPAQUE_KEYS}
+    if isinstance(value, list):
+        return [_strip_opaque(v) for v in value]
+    return value
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def server_tool_use(block: dict[str, Any]) -> ToolUse | None:
+    """A ``server_tool_use`` / ``mcp_tool_use`` content block as a ``ToolUse``."""
+    if block.get("type") not in _SERVER_TOOL_USE_TYPES:
+        return None
+    name = str(block.get("name", ""))
+    server = block.get("server_name")
+    arguments = block.get("input", {})
+    return ToolUse(
+        id=block.get("id", ""),
+        name=f"{server}.{name}" if server else name,
+        arguments=arguments if isinstance(arguments, dict) else {"input": arguments},
+    )
+
+
+def server_tool_result(block: dict[str, Any]) -> tuple[str, str, bool, dict[str, Any]] | None:
+    """``(tool_use_id, output, is_error, details)`` for an API-side tool result.
+
+    Covers ``web_search_tool_result``, ``web_fetch_tool_result`` and the rest of
+    the ``*_tool_result`` family (code execution, MCP connector). The plain
+    ``tool_result`` is a client tool's and is paired elsewhere.
+    """
+    btype = str(block.get("type", ""))
+    if btype == "tool_result" or not btype.endswith("_tool_result"):
+        return None
+    tool_use_id = str(block.get("tool_use_id", ""))
+    if not tool_use_id:
+        return None
+    content = _strip_opaque(block.get("content"))
+    details: dict[str, Any] = {"type": btype, "content": content}
+    is_error = bool(block.get("is_error", False))
+
+    if isinstance(content, dict) and ("error_code" in content or str(content.get("type", "")).endswith("error")):
+        return tool_use_id, f"{btype} error: {content.get('error_code', content.get('type'))}", True, details
+
+    if isinstance(content, str):
+        return tool_use_id, content, is_error, details
+
+    lines: list[str] = []
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "web_search_result":
+                fields = [item.get("title", ""), item.get("url", ""), item.get("page_age") or ""]
+                lines.append(" | ".join(str(f) for f in fields if f))
+            elif isinstance(item, dict) and item.get("type") == "text":
+                lines.append(str(item.get("text", "")))
+            else:
+                lines.append(_clip(json.dumps(item), 300))
+        if not content:
+            lines.append("(no results)")
+    elif isinstance(content, dict) and content.get("type") == "web_fetch_result":
+        doc = content.get("content") if isinstance(content.get("content"), dict) else {}
+        header = [content.get("url", ""), doc.get("title", ""), content.get("retrieved_at", "")]
+        lines.append(" | ".join(str(f) for f in header if f))
+        source = doc.get("source") if isinstance(doc.get("source"), dict) else {}
+        data = source.get("data")
+        if isinstance(data, str) and source.get("type") == "text":
+            lines.append(_clip(data, _SERVER_RESULT_TEXT_CHARS))
+    else:
+        lines.append(_clip(json.dumps(content), _SERVER_RESULT_TEXT_CHARS))
+    return tool_use_id, "\n".join(lines), is_error, details
+
+
+def server_tool_results(msg: dict[str, Any]) -> list[tuple[str, str, bool, dict[str, Any]]]:
+    """Every API-side tool result in an assistant message's content."""
+    out = []
+    for block in msg.get("content", []) or []:
+        if isinstance(block, dict):
+            parsed = server_tool_result(block)
+            if parsed is not None:
+                out.append(parsed)
+    return out
+
+
 # --- transcript -> trajectory ----------------------------------------------
 
 
@@ -113,6 +250,10 @@ def _blocks_from_message(msg: dict[str, Any]) -> list[ContentBlock]:
             out.append(ThinkingBlock(text=block["thinking"]))
         elif btype == "tool_use":
             out.append(ToolUse(id=block.get("id", ""), name=block.get("name", ""), arguments=block.get("input", {})))
+        else:
+            server_use = server_tool_use(block)
+            if server_use is not None:
+                out.append(server_use)
     return out
 
 
@@ -190,6 +331,10 @@ def _parse_transcript(path: Path) -> tuple[list[Turn], UsageStats, str, str, str
                     blocks.append(block)
                     if isinstance(block, ToolUse):
                         tool_blocks[block.id] = block
+                for tool_use_id, output, is_error, details in server_tool_results(msg):
+                    tool = tool_blocks.get(tool_use_id)
+                    if tool is not None:
+                        tool.output, tool.is_error, tool.details = output, is_error, details
 
             elif rtype == "user":
                 content = msg.get("content")
@@ -204,6 +349,9 @@ def _parse_transcript(path: Path) -> tuple[list[Turn], UsageStats, str, str, str
                         if tool is not None:
                             tool.output = _tool_result_text(res.get("content"))
                             tool.is_error = bool(res.get("is_error"))
+                            details = web_tool_details(row, tool, len(results))
+                            if details is not None:
+                                tool.details = details
                     continue
                 flush()
                 turn_input = content if isinstance(content, str) else _tool_result_text(content)

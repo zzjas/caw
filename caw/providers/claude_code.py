@@ -46,7 +46,13 @@ from caw.models import (
     UsageStats,
 )
 from caw.provider import Provider, ProviderSession
-from caw.providers.claude_transcript import allocate_cost, load_native_subagents
+from caw.providers.claude_transcript import (
+    allocate_cost,
+    load_native_subagents,
+    server_tool_results,
+    server_tool_use,
+    web_tool_details,
+)
 
 # -- Tool group → Claude Code tool name mapping --------------------------------
 
@@ -1229,6 +1235,7 @@ class ClaudeCodeSession(ProviderSession):
         content_items = msg_data.get("content", [])
         if not isinstance(content_items, list):
             return
+        results_in_row = sum(1 for c in content_items if isinstance(c, dict) and c.get("type") == "tool_result")
         for content in content_items:
             if not isinstance(content, dict) or content.get("type") != "tool_result":
                 continue
@@ -1255,9 +1262,35 @@ class ClaudeCodeSession(ProviderSession):
             if tid in tool_blocks:
                 tool_blocks[tid].output = output
                 tool_blocks[tid].is_error = is_error
+                details = web_tool_details(event, tool_blocks[tid], results_in_row)
+                if details is not None:
+                    tool_blocks[tid].details = details
                 if display:
                     display.on_tool_result(tool_blocks[tid])
                 log_tool_result(self._logger, tool_blocks[tid])
+
+    def _handle_assistant_event(
+        self,
+        event: dict[str, Any],
+        blocks: list[ContentBlock],
+        tool_blocks: dict[str, ToolUse],
+        display: Display | None,
+    ) -> None:
+        """Emit an assistant event's blocks, then pair any API-side tool results in it.
+
+        A server tool's result arrives in an *assistant* message (the API ran
+        it), not in a ``user`` row, so it is paired here rather than in
+        ``_pair_tool_results``.
+        """
+        self._emit_blocks(self._parse_assistant_blocks(event), blocks, tool_blocks, display)
+        for tool_use_id, output, is_error, details in server_tool_results(event.get("message") or {}):
+            tool = tool_blocks.get(tool_use_id)
+            if tool is None:
+                continue
+            tool.output, tool.is_error, tool.details = output, is_error, details
+            if display:
+                display.on_tool_result(tool)
+            log_tool_result(self._logger, tool)
 
     def _process_event(
         self,
@@ -1293,7 +1326,7 @@ class ClaudeCodeSession(ProviderSession):
                     log_metadata(self._logger, model=self._model)
 
         elif event_type == "assistant":
-            self._emit_blocks(self._parse_assistant_blocks(event), blocks, tool_blocks, display)
+            self._handle_assistant_event(event, blocks, tool_blocks, display)
 
         elif event_type == "user":
             # User events carry tool results — pair eagerly
@@ -1363,6 +1396,13 @@ class ClaudeCodeSession(ProviderSession):
                         arguments=block.get("input", {}),
                     )
                 )
+            else:
+                # An API-side call (``server_tool_use`` e.g. web_search): its
+                # result lands later in an assistant message and is paired by
+                # ``_handle_assistant_event``.
+                server_use = server_tool_use(block) if isinstance(block, dict) else None
+                if server_use is not None:
+                    result.append(server_use)
 
         return result
 
