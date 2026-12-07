@@ -12,10 +12,10 @@
       "output": 14.0
     },
     "gpt-5.6-sol": {
-      "input": 4.0,
-      "cached_input": 0.4,
-      "cache_write": 5.0,
-      "output": 20.0
+      "input": 5.0,
+      "cached_input": 0.5,
+      "cache_write": 6.25,
+      "output": 30.0
     },
     "gpt-5.6-terra": {
       "input": 2.0,
@@ -40,14 +40,20 @@
       "cached_input": 1.0,
       "cache_write": 12.5,
       "output": 50.0
+    },
+    "gpt-6-luna": {
+      "input": 0.1,
+      "cached_input": 0.01,
+      "cache_write": 0.125,
+      "output": 0.5
     }
   },
   "opencode": {
     "openai/gpt-5.6-sol": {
-      "input": 4.0,
-      "cached_input": 0.4,
-      "cache_write": 5.0,
-      "output": 20.0
+      "input": 5.0,
+      "cached_input": 0.5,
+      "cache_write": 6.25,
+      "output": 30.0
     },
     "openai/gpt-5.6-terra": {
       "input": 2.0,
