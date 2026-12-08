@@ -121,6 +121,11 @@
       "input": 1.75,
       "cached_input": 0.175,
       "output": 14.0
+    },
+    "amazon-bedrock/us.zai.glm-5.4": {
+      "input": 1.4,
+      "cached_input": 0.26,
+      "output": 4.4
     }
   }
 }

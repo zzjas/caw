@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from typer.testing import CliRunner
 
 from caw import config, pricing
@@ -57,6 +59,14 @@ def test_compute_cost_from_baked():
     # 1M of each at gpt-5.5 rates: 5 + 0.5 + 30 = 35.5
     cost = pricing.compute_cost("opencode", "openai/gpt-5.5", _usage(1_000_000, 1_000_000, 1_000_000))
     assert cost == 35.5
+
+
+def test_bedrock_glm_cache_writes_bill_as_input():
+    # GLM 5.4 on Bedrock reports most of a prompt as cache writes; z.ai charges
+    # no separate write rate, so they bill at the input rate.
+    usage = _usage(inp=1_000_000, out=1_000_000, cached=1_000_000, written=1_000_000)
+    cost = pricing.compute_cost("opencode", "amazon-bedrock/us.zai.glm-5.4", usage)
+    assert cost == pytest.approx(1.4 + 4.4 + 0.26 + 1.4)
 
 
 def test_compute_cost_unknown_model_is_zero():

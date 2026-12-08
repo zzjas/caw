@@ -162,6 +162,75 @@ def _find_opencode_binary() -> str:
     return _resolve_opencode_path() or "opencode"
 
 
+# -- CLI generation -------------------------------------------------------------
+#
+# opencode 2 changed the command line under us in two places that matter here:
+#
+# * ``--variant`` is gone; the reasoning variant rides on the model as
+#   ``provider/model#variant``. Passing ``--variant`` makes ``run`` print its
+#   usage and exit 1, so every turn with a reasoning level fails.
+# * ``run`` attaches to a shared background service unless told otherwise. That
+#   service outlives the turn and keeps the environment of whichever call
+#   started it, so two sessions with different credentials would share one.
+#   ``--standalone`` gives each turn a private server; sessions are stored on
+#   disk, so ``--session`` still resumes across turns.
+#
+# ``--dangerously-skip-permissions`` is still accepted by 2 as an alias of
+# ``--auto``, so it stays the same on both.
+
+_VERSION_RE = re.compile(r"(\d+)\.\d+\.\d+")
+_major_cache: dict[str, int | None] = {}
+
+
+def _opencode_major_version(binary: str) -> int | None:
+    """Major version of the opencode CLI at *binary*, or ``None`` if unknown.
+
+    Asked once per binary path and cached; an unreadable version is treated as
+    opencode 1, which is what this provider was written against.
+    """
+    if binary in _major_cache:
+        return _major_cache[binary]
+    major: int | None = None
+    try:
+        out = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+        m = _VERSION_RE.search(out.stdout or "") or _VERSION_RE.search(out.stderr or "")
+        if m:
+            major = int(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        major = None
+    if major is None:
+        logger.warning("could not read the opencode version from %s; assuming opencode 1", binary)
+    _major_cache[binary] = major
+    return major
+
+
+def _is_v2(binary: str) -> bool:
+    major = _opencode_major_version(binary)
+    return major is not None and major >= 2
+
+
+def _model_args(binary: str, model: str | None, reasoning: str | None) -> list[str]:
+    """``--model`` / reasoning-variant arguments for *binary*'s CLI generation."""
+    if not _is_v2(binary):
+        args = ["--model", model] if model else []
+        if reasoning:
+            args += ["--variant", reasoning]
+        return args
+    if not model:
+        if reasoning:
+            logger.warning("opencode 2 takes a reasoning variant only on a model; ignoring %r", reasoning)
+        return []
+    if reasoning and "#" not in model:
+        model = f"{model}#{reasoning}"
+    return ["--model", model]
+
+
 # -- Usage-limit detection ----------------------------------------------------
 
 _DEFAULT_WAIT_MINUTES = 60
@@ -191,14 +260,17 @@ def detect_opencode_usage_limit(text: str) -> int | None:
 
 # opencode tool ids (see opencode/packages/opencode/src/tool/registry.ts):
 #   bash, edit, write, glob, grep, read, task, todowrite, webfetch, websearch
+# opencode 2 renamed two of them: bash → shell, task → subagent. Both names are
+# listed, because a ``tools`` entry naming a tool the CLI does not have is
+# ignored, so one map serves both generations.
 # Note: the "question" tool is auto-denied by opencode in non-interactive run.
 
 _TOOL_GROUP_MAP: dict[ToolGroup, list[str]] = {
     ToolGroup.READER: ["read", "glob", "grep"],
     ToolGroup.WRITER: ["edit", "write"],
-    ToolGroup.EXEC: ["bash"],
+    ToolGroup.EXEC: ["bash", "shell"],
     ToolGroup.WEB: ["webfetch", "websearch"],
-    ToolGroup.PARALLEL: ["task"],
+    ToolGroup.PARALLEL: ["task", "subagent"],
     ToolGroup.INTERACTION: [],  # already auto-denied by opencode in non-interactive mode
 }
 
@@ -316,22 +388,21 @@ class OpencodeSession(ProviderSession):
         if not self._has_sent and self._system_prompt:
             prompt = f"{self._system_prompt}\n\n{message}"
 
+        binary = _find_opencode_binary()
         cmd = [
-            _find_opencode_binary(),
+            binary,
             "run",
             "--format",
             "json",
             "--dangerously-skip-permissions",
         ]
+        if _is_v2(binary):
+            cmd.append("--standalone")
 
         if self._opencode_session_id:
             cmd += ["--session", self._opencode_session_id]
 
-        if self._model:
-            cmd += ["--model", self._model]
-
-        if self._reasoning:
-            cmd += ["--variant", self._reasoning]
+        cmd += _model_args(binary, self._model, self._reasoning)
 
         # Emit thinking blocks too
         cmd += ["--thinking"]
@@ -724,21 +795,28 @@ class OpencodeProvider(Provider):
         """
         from caw._pty import drive_interactive_pty
 
-        cmd = [_find_opencode_binary(), "run", "--interactive"]
-
+        binary = _find_opencode_binary()
         model = kwargs.get("model")
-        if model:
-            cmd += ["--model", model]
         reasoning = kwargs.get("reasoning")
-        if reasoning:
-            cmd += ["--variant", reasoning]
+        # opencode 2 has no `run --interactive`: the TUI is the bare command,
+        # it takes the first message as `--prompt`, and it has no model flag, so
+        # the model (variant included) goes in through the config file.
+        v2_model: str | None = None
+        if _is_v2(binary):
+            cmd = [binary]
+            model_args = _model_args(binary, model, reasoning)
+            v2_model = model_args[1] if model_args else None
+        else:
+            cmd = [binary, "run", "--interactive", *_model_args(binary, model, reasoning)]
         if kwargs.get("dangerously_skip_permissions", True):
             cmd += ["--dangerously-skip-permissions"]
 
         config_path: str | None = None
         disabled_tools = kwargs.get("disabled_tools")
-        if mcp_servers or disabled_tools:
+        if mcp_servers or disabled_tools or v2_model:
             config: dict[str, Any] = {"$schema": "https://opencode.ai/config.json"}
+            if v2_model:
+                config["model"] = v2_model
             if mcp_servers:
                 mcp: dict[str, Any] = {}
                 for srv in mcp_servers:
@@ -756,7 +834,10 @@ class OpencodeProvider(Provider):
             with os.fdopen(fd, "w") as f:
                 json.dump(config, f)
 
-        cmd.append(initial_prompt)
+        if _is_v2(binary):
+            cmd += ["--prompt", initial_prompt]
+        else:
+            cmd.append(initial_prompt)
 
         env = {"OPENCODE_CONFIG": config_path} if config_path else None
 

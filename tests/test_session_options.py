@@ -209,3 +209,70 @@ class TestSandboxFlags:
         cmd = self._cmd(monkeypatch, sandbox="danger-full-access")
         assert "--dangerously-bypass-approvals-and-sandbox" in cmd
         assert "--sandbox" not in cmd
+
+
+class TestOpencodeCli:
+    """opencode 2 dropped `--variant` (the variant rides on the model as
+    `provider/model#variant`) and runs every `run` on a shared background
+    service unless given `--standalone`. Emitting `--variant` to it prints the
+    usage and exits 1 before any work."""
+
+    MODEL = "amazon-bedrock/us.xai.grok-4.7"
+
+    def _cmd(self, monkeypatch, major, **kwargs):
+        seen = {}
+
+        class _Proc(_FakeProc):
+            pid = 0
+
+        def fake_popen(cmd, **kw):
+            seen["cmd"] = cmd
+            return _Proc()
+
+        monkeypatch.setattr("caw.providers.opencode._opencode_major_version", lambda binary: major)
+        monkeypatch.setattr("caw.providers.opencode.subprocess.Popen", fake_popen)
+        OpencodeProvider().start_session(mcp_servers=[], **kwargs).send("hi")
+        return seen["cmd"]
+
+    def test_v2_puts_the_variant_on_the_model(self, monkeypatch):
+        cmd = self._cmd(monkeypatch, 2, model=self.MODEL, reasoning="high")
+        assert "--variant" not in cmd
+        assert cmd[cmd.index("--model") + 1] == f"{self.MODEL}#high"
+
+    def test_v2_keeps_a_variant_already_on_the_model(self, monkeypatch):
+        cmd = self._cmd(monkeypatch, 2, model=f"{self.MODEL}#low", reasoning="high")
+        assert cmd[cmd.index("--model") + 1] == f"{self.MODEL}#low"
+
+    def test_v2_runs_standalone(self, monkeypatch):
+        cmd = self._cmd(monkeypatch, 2, model=self.MODEL)
+        assert "--standalone" in cmd
+        assert cmd[cmd.index("--model") + 1] == self.MODEL
+
+    def test_v1_keeps_the_variant_flag(self, monkeypatch):
+        cmd = self._cmd(monkeypatch, 1, model=self.MODEL, reasoning="high")
+        assert cmd[cmd.index("--variant") + 1] == "high"
+        assert cmd[cmd.index("--model") + 1] == self.MODEL
+        assert "--standalone" not in cmd
+
+    def test_unknown_version_is_treated_as_v1(self, monkeypatch):
+        cmd = self._cmd(monkeypatch, None, model=self.MODEL, reasoning="high")
+        assert "--variant" in cmd
+
+    @pytest.mark.parametrize("major", [1, 2])
+    def test_both_generations_skip_permission_prompts(self, monkeypatch, major):
+        assert "--dangerously-skip-permissions" in self._cmd(monkeypatch, major, model=self.MODEL)
+
+    @pytest.mark.parametrize(("text", "major"), [("opencode v2.4.5\n", 2), ("1.19.6\n", 1)])
+    def test_version_is_read_from_the_cli(self, monkeypatch, text, major):
+        from caw.providers import opencode
+
+        result = type("_R", (), {"stdout": text, "stderr": ""})()
+        monkeypatch.setattr(opencode, "_major_cache", {})
+        monkeypatch.setattr(opencode.subprocess, "run", lambda *a, **kw: result)
+        assert opencode._opencode_major_version("opencode") == major
+
+    def test_disabling_exec_covers_the_renamed_shell_tool(self):
+        from caw.models import ToolGroup
+
+        disabled = OpencodeProvider().resolve_tool_restrictions(ToolGroup.READER)["disabled_tools"]
+        assert {"bash", "shell", "task", "subagent"} <= set(disabled)
